@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -41,6 +42,10 @@ const char* kUsage =
     "  gpuspy view <project.json> [options]\n"
     "      Open a window that plays the project, shows every pass and every\n"
     "      watch, reads the values under the mouse and reloads on change.\n"
+    "  gpuspy check <project.json> [options]\n"
+    "      Compare the statistics, pictures and pixel values the window gets\n"
+    "      from the GPU with the same computed on the CPU. For trying a new\n"
+    "      GPU or driver; exits with 1 if they disagree.\n"
     "options for run, live and view:\n"
     "      --out <dir>      where to write captures (default: gpuspy-out)\n"
     "      --frames <n>     number of frames to run (run and live only;\n"
@@ -398,6 +403,137 @@ int run(Host& host, const std::string& projectPath, const RunOptions& options,
     return 0;
 }
 
+// Renders the project and compares what the preview window gets from the GPU
+// (statistics, pictures, single pixels) with the same things computed on the
+// CPU from a full readback. Returns 0 when they agree.
+int check(Host& host, const std::string& projectPath, uint32_t frames) {
+    std::vector<std::string> files;
+    Reporter quiet;
+    quiet.info = [](const std::string&) {};
+    quiet.warning = [](const std::string& text) { fprintf(stderr, "%s", text.c_str()); };
+    Session session(host, projectPath, frames, files, quiet);
+    Gpu& gpu = host.device();
+    Inspector& inspector = host.inspect();
+    printf("device  %s%s\n", gpu.deviceName.c_str(), gpu.softwareDevice ? " (software renderer)" : "");
+
+    // A statistic that differs, at most a few per watch.
+    uint32_t problems = 0, compared = 0;
+    auto differs = [&](const std::string& what, const char* field, double fromGpu, double fromCpu) {
+        if (++problems <= 20)
+            printf("  DIFFERS %s: %s is %.9g on the GPU, %.9g on the CPU\n", what.c_str(), field, fromGpu, fromCpu);
+    };
+
+    const uint32_t count = std::min(session.project.frames, 16u);
+    for (uint32_t index = 0; index < count; index++) {
+        // Spread over the whole run when it is longer than what is checked.
+        const uint32_t frame = count > 1 ? (uint32_t)((uint64_t)index * (session.project.frames - 1) / (count - 1)) : 0;
+        session.render(frame);
+        for (auto& pass : session.passes) {
+            Renderer& renderer = *pass.renderer;
+            const Frame& full = pass.frame;
+            const size_t pixels = (size_t)full.width * full.height;
+            const std::string where = "frame " + std::to_string(frame) + ", " + pass.pass->name;
+
+            std::vector<WatchResult> kinds;
+            std::vector<WatchStats> fromGpu = inspector.stats(renderer, kinds);
+            for (size_t i = 0; i < fromGpu.size(); i++) {
+                const WatchStats& g = fromGpu[i];
+                const WatchStats& c = pass.stats[i];
+                const std::string what = where + ", " + full.watches[i].watch.name;
+                compared++;
+                if (kinds[i].kind != full.watches[i].kind) differs(what, "kind", (double)kinds[i].kind, (double)full.watches[i].kind);
+                if (kinds[i].components != full.watches[i].components)
+                    differs(what, "components", kinds[i].components, full.watches[i].components);
+                if (g.covered != c.covered) differs(what, "covered", g.covered, c.covered);
+                if (g.nanCount != c.nanCount) differs(what, "nan count", g.nanCount, c.nanCount);
+                if (g.infCount != c.infCount) differs(what, "inf count", g.infCount, c.infCount);
+                if (g.fired != c.fired) differs(what, "fired", g.fired, c.fired);
+                for (uint32_t k = 0; k < full.watches[i].components; k++) {
+                    if (g.finite[k] != c.finite[k]) differs(what, "finite", g.finite[k], c.finite[k]);
+                    if (!c.finite[k]) continue;
+                    if (g.min[k] != c.min[k]) differs(what, "min", g.min[k], c.min[k]);
+                    if (g.max[k] != c.max[k]) differs(what, "max", g.max[k], c.max[k]);
+                    // The GPU sums each row in single precision.
+                    const double scale = std::max({std::fabs((double)c.min[k]), std::fabs((double)c.max[k]), 1e-30});
+                    if (std::fabs(g.mean[k] - c.mean[k]) > 1e-5 * scale) differs(what, "mean", g.mean[k], c.mean[k]);
+                }
+            }
+
+            // Pictures: the colour target and every watch, in the automatic range.
+            Image picture = gpu.createImage(full.width, full.height, 1, VK_FORMAT_R8G8B8A8_UNORM,
+                                            Inspector::pictureUsage() | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                            VK_IMAGE_ASPECT_COLOR_BIT, false);
+            Buffer bytes = gpu.createBuffer(pixels * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+            std::vector<uint8_t> expected(pixels * 4);
+            for (int layer = -1; layer < (int)full.watches.size(); layer++) {
+                Inspector::Preview job;
+                job.renderer = &renderer;
+                job.layer = layer;
+                job.picture = &picture;
+                if (layer < 0) {
+                    colorPixels(full, expected.data());
+                } else {
+                    previewRange(full.watches[layer], pass.stats[layer], job.range);
+                    previewPixels(full.watches[layer], job.range, expected.data());
+                }
+                inspector.preview({job});
+                gpu.submit([&](VkCommandBuffer cmd) {
+                    transition(cmd, picture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                    VkBufferImageCopy region{};
+                    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    region.imageExtent = {full.width, full.height, 1};
+                    vkCmdCopyImageToBuffer(cmd, picture.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bytes.buffer,
+                                           1, &region);
+                });
+                const uint8_t* got = (const uint8_t*)bytes.mapped;
+                size_t off = 0, wrong = 0;
+                for (size_t i = 0; i < pixels * 4; i++) {
+                    const int d = std::abs((int)got[i] - (int)expected[i]);
+                    off += d == 1;   // rounding at the last bit is allowed
+                    wrong += d > 1;
+                }
+                compared++;
+                const std::string name = layer < 0 ? "color" : full.watches[layer].watch.name;
+                if (wrong) {
+                    if (++problems <= 20)
+                        printf("  DIFFERS %s, picture of %s: %zu of %zu bytes differ by more than 1\n",
+                               where.c_str(), name.c_str(), wrong, pixels * 4);
+                } else if (off > pixels * 4 / 50 && ++problems <= 20) {
+                    printf("  DIFFERS %s, picture of %s: %zu of %zu bytes are off by 1\n", where.c_str(),
+                           name.c_str(), off, pixels * 4);
+                }
+            }
+            gpu.destroy(bytes);
+            gpu.destroy(picture);
+
+            // Single pixels, on a grid across the image.
+            for (uint32_t gy = 0; gy < 5; gy++)
+                for (uint32_t gx = 0; gx < 5; gx++) {
+                    const uint32_t x = gx * (full.width - 1) / 4, y = gy * (full.height - 1) / 4;
+                    const size_t i = (size_t)y * full.width + x;
+                    PixelProbe probe = renderer.probe(x, y);
+                    bool same = probe.floatColor ? memcmp(probe.colorFloat, &full.colorFloat[i * 4], 16) == 0
+                                                 : memcmp(probe.color, &full.color[i * 4], 4) == 0;
+                    for (size_t w = 0; w < full.watches.size(); w++) {
+                        same = same && (probe.covered[w] != 0) == (full.watches[w].covered[i] != 0);
+                        if (full.watches[w].covered[i])
+                            same = same && memcmp(&probe.values[w * 4], &full.watches[w].values[i * 4], 16) == 0;
+                    }
+                    compared++;
+                    if (!same && ++problems <= 20)
+                        printf("  DIFFERS %s: pixel %u, %u read alone is not what the full readback has\n",
+                               where.c_str(), x, y);
+                }
+        }
+    }
+    if (problems > 20) printf("  ... and %u more\n", problems - 20);
+    printf("%u frame%s, %u comparisons: %s\n", count, count == 1 ? "" : "s", compared,
+           problems ? "the GPU and the CPU disagree" : "the GPU and the CPU agree");
+    if (problems) return 1;
+    return gpu.validationErrors ? 2 : 0;
+}
+
 volatile std::sig_atomic_t stopRequested = 0;
 
 // Runs the project, then again every time one of its files changes.
@@ -481,7 +617,8 @@ int main(int argc, char** argv) {
     try {
         if (args[0] == "new" && args.size() == 2) return newProject(args[1]);
         if (args[0] == "inspect" && args.size() == 2) return inspect(args[1]);
-        if ((args[0] == "run" || args[0] == "live" || args[0] == "view") && args.size() >= 2) {
+        if ((args[0] == "run" || args[0] == "live" || args[0] == "view" || args[0] == "check") &&
+            args.size() >= 2) {
             RunOptions options;
             std::string& out = options.out;
             uint32_t& frames = options.frames;
@@ -525,6 +662,7 @@ int main(int argc, char** argv) {
 #endif
             }
             if (args[0] == "live") return live(host, args[1], options);
+            if (args[0] == "check") return check(host, args[1], options.frames);
             std::vector<std::string> files;
             return run(host, args[1], options, files);
         }

@@ -37,6 +37,7 @@ gpuspy inspect <shader.slang | project.json>   list a shader's inputs and watche
 gpuspy run     <project.json>                  render and write captures to gpuspy-out/
 gpuspy live    <project.json>                  run again whenever a file changes
 gpuspy view    <project.json>                  preview window with hot reload
+gpuspy check   <project.json>                  compare GPU statistics and pictures with the CPU ones
 ```
 
 In the window, the camera, the model and every number given in the project
