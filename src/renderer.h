@@ -75,19 +75,26 @@ public:
     // renderer has to outlive this one's use of it.
     void setTexture(const std::string& name, const Image& image);
 
-    // What render() draws into. After render() both can be sampled.
+    // What draw() draws into. After draw() both can be sampled.
     const Image& colorTarget() const { return color_; }
     const Image& depthTarget() const { return depth_; }
     const ShaderProgram& program() const { return program_; }
 
+    // Each of these records commands and leaves submitting them to the caller,
+    // so that a whole frame, all its passes included, can go to the GPU at once.
+    //
     // draw() renders the frame and leaves it on the GPU: the colour and depth
     // targets readable as textures, the watch images in the GENERAL layout.
-    // read() copies the frame drawn last to the CPU, every pixel of every
-    // watch. render() does both.
-    void draw();
-    Frame read();
-    Frame render();
-    // Copies back a single pixel of the frame drawn last.
+    void draw(VkCommandBuffer cmd);
+    // Copies the frame drawn last to the CPU, every pixel of every watch.
+    // frame() returns the copy once the commands have run.
+    void copyFrame(VkCommandBuffer cmd);
+    Frame frame();
+    // The same for a single pixel. One outside the target reads as zeros.
+    void copyPixel(VkCommandBuffer cmd, uint32_t x, uint32_t y);
+    PixelProbe pixel();
+
+    // copyPixel() and pixel() with a submit of their own in between.
     PixelProbe probe(uint32_t x, uint32_t y);
 
     // The watch images, one layer per watch; empty images when the shader
@@ -119,8 +126,9 @@ private:
     VkFormat colorFormat_ = VK_FORMAT_UNDEFINED;
 
     Image color_, depth_, watchValues_, watchMeta_;
-    Buffer colorReadback_, valuesReadback_, metaReadback_; // made by the first read()
-    Buffer probeReadback_;                                 // made by the first probe()
+    Buffer colorReadback_, valuesReadback_, metaReadback_; // made by the first copyFrame()
+    Buffer probeReadback_;                                 // made by the first copyPixel()
+    bool probeInside_ = false;                             // the pixel copied last was inside the target
     Buffer spyEnabled_, spyDisabled_;
 
     std::vector<VkDescriptorSetLayout> setLayouts_;

@@ -161,9 +161,9 @@ FrameTime Session::timeOf(uint32_t frame) const {
     return {frame, (float)frame / project.fps, 1.0f / project.fps};
 }
 
-std::string Session::render(uint32_t frame) {
+std::string Session::render(uint32_t frame, const std::function<void(VkCommandBuffer)>& more) {
     const FrameTime time = timeOf(frame);
-    std::string firedBy;
+    std::vector<const Renderer*> renderers;
     for (auto& state : passes) {
         state.info = {};
         state.info.frame = frame;
@@ -179,17 +179,31 @@ std::string Session::render(uint32_t frame) {
             state.renderer->setUniform(source.path, values);
             state.info.uniforms[source.path] = values;
         }
+        renderers.push_back(state.renderer.get());
+    }
 
+    // The whole frame in one submit: every pass, then what is wanted of them.
+    gpu_->submit([&](VkCommandBuffer cmd) {
+        for (auto& state : passes) state.renderer->draw(cmd);
+        if (readback_ == Readback::Full)
+            for (auto& state : passes) state.renderer->copyFrame(cmd);
+        else
+            inspector_->recordStats(cmd, renderers);
+        if (more) more(cmd);
+    });
+
+    std::string firedBy;
+    for (size_t p = 0; p < passes.size(); p++) {
+        SessionPass& state = passes[p];
         state.stats.clear();
         if (readback_ == Readback::Full) {
-            state.frame = state.renderer->render();
+            state.frame = state.renderer->frame();
             for (auto& watch : state.frame.watches) state.stats.push_back(computeStats(watch));
         } else {
-            state.renderer->draw();
             state.frame = {};
             state.frame.width = state.pass->render.width;
             state.frame.height = state.pass->render.height;
-            state.stats = inspector_->stats(*state.renderer, state.frame.watches);
+            state.stats = inspector_->readStats(p, state.frame.watches);
         }
         for (size_t i = 0; i < state.frame.watches.size(); i++) {
             const Watch& watch = state.frame.watches[i].watch;
@@ -201,8 +215,11 @@ std::string Session::render(uint32_t frame) {
 }
 
 void Session::readAll() {
+    gpu_->submit([&](VkCommandBuffer cmd) {
+        for (auto& state : passes) state.renderer->copyFrame(cmd);
+    });
     for (auto& state : passes) {
-        state.frame = state.renderer->read();
+        state.frame = state.renderer->frame();
         state.stats.clear();
         for (auto& watch : state.frame.watches) state.stats.push_back(computeStats(watch));
     }

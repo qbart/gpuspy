@@ -24,7 +24,9 @@ struct InspectParams {
 // Binding numbers in gpuspy_inspect.slang.
 enum : uint32_t { kValues = 0, kMeta = 1, kRows = 2, kPicture = 3, kFloatColor = 4, kBindingCount = 5 };
 
-const uint32_t kMaxSetsInFlight = 256;
+// Sets for one batch of pictures and one of statistics, a set per pass.
+const uint32_t kMaxStatsSets = 192;
+const uint32_t kMaxSetsInFlight = kMaxStatsSets + (uint32_t)Inspector::kMaxPreviews;
 
 } // namespace
 
@@ -58,7 +60,7 @@ Inspector::Inspector(Gpu& gpu, Compiler& compiler) : gpu_(gpu) {
     check(vkCreatePipelineLayout(gpu_.device, &layoutInfo, nullptr, &layout_),
           "creating the inspector's pipeline layout");
 
-    // Sets are made for one batch of work and freed when it has run.
+    // Sets are made for one batch of work and freed when the next one starts.
     const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * kMaxSetsInFlight},
                                           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxSetsInFlight},
                                           {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxSetsInFlight}};
@@ -99,14 +101,21 @@ Inspector::~Inspector() {
     if (setLayout_) vkDestroyDescriptorSetLayout(gpu_.device, setLayout_, nullptr);
 }
 
-VkDescriptorSet Inspector::makeSet() {
+VkDescriptorSet Inspector::makeSet(std::vector<VkDescriptorSet>& owner) {
     VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     info.descriptorPool = pool_;
     info.descriptorSetCount = 1;
     info.pSetLayouts = &setLayout_;
     VkDescriptorSet set;
     check(vkAllocateDescriptorSets(gpu_.device, &info, &set), "allocating a descriptor set");
+    owner.push_back(set);
     return set;
+}
+
+void Inspector::freeSets(std::vector<VkDescriptorSet>& sets) {
+    if (sets.empty()) return;
+    check(vkFreeDescriptorSets(gpu_.device, pool_, (uint32_t)sets.size(), sets.data()), "freeing descriptor sets");
+    sets.clear();
 }
 
 void Inspector::bindWatchImages(VkDescriptorSet set, const Renderer& renderer) {
@@ -124,43 +133,69 @@ void Inspector::bindWatchImages(VkDescriptorSet set, const Renderer& renderer) {
     vkUpdateDescriptorSets(gpu_.device, 2, writes, 0, nullptr);
 }
 
-std::vector<WatchStats> Inspector::stats(const Renderer& renderer, std::vector<WatchResult>& watches) {
-    const std::vector<Watch>& declared = renderer.program().watches;
-    const uint32_t layers = (uint32_t)declared.size();
-    watches.assign(layers, {});
-    for (uint32_t i = 0; i < layers; i++) watches[i].watch = declared[i];
-    std::vector<WatchStats> out(layers);
-    if (!layers) return out;
+void Inspector::recordStats(VkCommandBuffer cmd, const std::vector<const Renderer*>& renderers) {
+    freeSets(statsSets_);
+    slots_.assign(renderers.size(), {});
 
-    const uint32_t width = renderer.settings().width, height = renderer.settings().height;
-    const VkDeviceSize size = (VkDeviceSize)height * layers * sizeof(RowStats);
+    // Every pass gets its own stretch of the rows buffer.
+    const VkDeviceSize alignment = std::max<VkDeviceSize>(gpu_.properties.limits.minStorageBufferOffsetAlignment, 4);
+    VkDeviceSize size = 0;
+    uint32_t watching = 0;
+    for (size_t i = 0; i < renderers.size(); i++) {
+        const Renderer& renderer = *renderers[i];
+        slots_[i].renderer = &renderer;
+        const VkDeviceSize layers = renderer.program().watches.size();
+        if (!layers) continue;
+        size = (size + alignment - 1) / alignment * alignment;
+        slots_[i].offset = size;
+        size += renderer.settings().height * layers * sizeof(RowStats);
+        watching++;
+    }
+    if (!watching) return;
+    if (watching > kMaxStatsSets)
+        throw GpuError("more than " + std::to_string(kMaxStatsSets) + " passes with watches");
     if (rows_.size < size) {
         gpu_.destroy(rows_);
         rows_ = gpu_.createBuffer(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     }
 
-    VkDescriptorSet set = makeSet();
-    bindWatchImages(set, renderer);
-    VkDescriptorBufferInfo buffer{rows_.buffer, 0, size};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = set;
-    write.dstBinding = kRows;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    write.pBufferInfo = &buffer;
-    vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, statsPipeline_);
+    for (const StatsSlot& slot : slots_) {
+        const Renderer& renderer = *slot.renderer;
+        const uint32_t layers = (uint32_t)renderer.program().watches.size();
+        if (!layers) continue;
+        const uint32_t width = renderer.settings().width, height = renderer.settings().height;
 
-    gpu_.submit([&](VkCommandBuffer cmd) {
+        VkDescriptorSet set = makeSet(statsSets_);
+        bindWatchImages(set, renderer);
+        VkDescriptorBufferInfo buffer{rows_.buffer, slot.offset, (VkDeviceSize)height * layers * sizeof(RowStats)};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = set;
+        write.dstBinding = kRows;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &buffer;
+        vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
+
         InspectParams params{width, height, layers, 0, 0, 1};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, statsPipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
         vkCmdDispatch(cmd, (height + 63) / 64, layers, 1); // 64 rows per group, one group row per layer
-    });
-    check(vkFreeDescriptorSets(gpu_.device, pool_, 1, &set), "freeing a descriptor set");
+    }
+}
+
+std::vector<WatchStats> Inspector::readStats(size_t index, std::vector<WatchResult>& watches) const {
+    const StatsSlot& slot = slots_.at(index);
+    const std::vector<Watch>& declared = slot.renderer->program().watches;
+    const uint32_t layers = (uint32_t)declared.size();
+    const uint32_t height = slot.renderer->settings().height;
+    watches.assign(layers, {});
+    for (uint32_t i = 0; i < layers; i++) watches[i].watch = declared[i];
+    std::vector<WatchStats> out(layers);
+    if (!layers) return out;
 
     // Merge the rows the way computeStats walks the pixels.
-    const RowStats* rows = (const RowStats*)rows_.mapped;
+    const RowStats* rows = (const RowStats*)((const uint8_t*)rows_.mapped + slot.offset);
     for (uint32_t layer = 0; layer < layers; layer++) {
         WatchStats& s = out[layer];
         uint64_t finite[4] = {0, 0, 0, 0};
@@ -193,79 +228,68 @@ std::vector<WatchStats> Inspector::stats(const Renderer& renderer, std::vector<W
     return out;
 }
 
-void Inspector::preview(const std::vector<Preview>& jobs) {
-    if (jobs.empty()) return;
-    if (jobs.size() > kMaxSetsInFlight) {
-        // More pictures than the pool holds sets for: in pieces.
-        for (size_t at = 0; at < jobs.size(); at += kMaxSetsInFlight)
-            preview({jobs.begin() + at, jobs.begin() + std::min(jobs.size(), at + kMaxSetsInFlight)});
-        return;
-    }
+void Inspector::preview(VkCommandBuffer cmd, const std::vector<Preview>& jobs) {
+    freeSets(previewSets_);
+    if (jobs.size() > kMaxPreviews)
+        throw GpuError("more than " + std::to_string(kMaxPreviews) + " pictures at once");
 
-    std::vector<VkDescriptorSet> sets;
-    gpu_.submit([&](VkCommandBuffer cmd) {
-        for (const Preview& job : jobs) {
-            const Renderer& renderer = *job.renderer;
-            const Image& picture = *job.picture;
-            const Image& color = renderer.colorTarget();
-            const uint32_t width = renderer.settings().width, height = renderer.settings().height;
-            const bool floatColor = renderer.settings().colorFormat == ColorFormat::Rgba32f;
+    for (const Preview& job : jobs) {
+        const Renderer& renderer = *job.renderer;
+        const Image& picture = *job.picture;
+        const Image& color = renderer.colorTarget();
+        const uint32_t width = renderer.settings().width, height = renderer.settings().height;
+        const bool floatColor = renderer.settings().colorFormat == ColorFormat::Rgba32f;
 
-            if (job.layer < 0 && !floatColor) {
-                // 8-bit targets are shown as the bytes they store, sRGB ones
-                // included: copying between the two formats keeps the bytes.
-                transition(cmd, color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                transition(cmd, picture, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                VkImageCopy copy{};
-                copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                copy.extent = {width, height, 1};
-                vkCmdCopyImage(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, picture.image,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-                transition(cmd, color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                transition(cmd, picture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                continue;
-            }
-
-            VkDescriptorSet set = makeSet();
-            sets.push_back(set);
-            VkDescriptorImageInfo target{VK_NULL_HANDLE, picture.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo source{VK_NULL_HANDLE, color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet writes[2] = {};
-            writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[0].dstSet = set;
-            writes[0].dstBinding = kPicture;
-            writes[0].descriptorCount = 1;
-            writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            writes[0].pImageInfo = &target;
-            uint32_t writeCount = 1;
-            if (job.layer < 0) {
-                writes[1] = writes[0];
-                writes[1].dstBinding = kFloatColor;
-                writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-                writes[1].pImageInfo = &source;
-                writeCount = 2;
-            } else {
-                bindWatchImages(set, renderer);
-            }
-            vkUpdateDescriptorSets(gpu_.device, writeCount, writes, 0, nullptr);
-
-            InspectParams params{width, height, 0, (uint32_t)std::max(job.layer, 0), job.range[0],
-                                 job.range[1] - job.range[0]};
-            transition(cmd, picture, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, job.layer < 0 ? colorPipeline_ : watchPipeline_);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set, 0, nullptr);
-            vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
-            vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
-            transition(cmd, picture, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (job.layer < 0 && !floatColor) {
+            // 8-bit targets are shown as the bytes they store, sRGB ones
+            // included: copying between the two formats keeps the bytes.
+            transition(cmd, color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            transition(cmd, picture, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkImageCopy copy{};
+            copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.extent = {width, height, 1};
+            vkCmdCopyImage(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, picture.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            transition(cmd, color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            transition(cmd, picture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            continue;
         }
-    });
-    if (!sets.empty())
-        check(vkFreeDescriptorSets(gpu_.device, pool_, (uint32_t)sets.size(), sets.data()),
-              "freeing descriptor sets");
+
+        VkDescriptorSet set = makeSet(previewSets_);
+        VkDescriptorImageInfo target{VK_NULL_HANDLE, picture.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo source{VK_NULL_HANDLE, color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet writes[2] = {};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = set;
+        writes[0].dstBinding = kPicture;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[0].pImageInfo = &target;
+        uint32_t writeCount = 1;
+        if (job.layer < 0) {
+            writes[1] = writes[0];
+            writes[1].dstBinding = kFloatColor;
+            writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            writes[1].pImageInfo = &source;
+            writeCount = 2;
+        } else {
+            bindWatchImages(set, renderer);
+        }
+        vkUpdateDescriptorSets(gpu_.device, writeCount, writes, 0, nullptr);
+
+        InspectParams params{width, height, 0, (uint32_t)std::max(job.layer, 0), job.range[0],
+                             job.range[1] - job.range[0]};
+        transition(cmd, picture, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, job.layer < 0 ? colorPipeline_ : watchPipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
+        vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
+        transition(cmd, picture, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
 }
 
 } // namespace gpuspy

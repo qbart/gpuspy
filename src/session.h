@@ -93,7 +93,10 @@ public:
     // and info. Any frame can be rendered at any time; a frame depends only on
     // its number. Returns the trigger that fired ("CAPTURE_IF(x)", with the
     // pass name in front when the project has a pass list), or "" if none did.
-    std::string render(uint32_t frame);
+    //
+    // The frame goes to the GPU in one submit, which is waited for once.
+    // `more` can add commands to it that run after every pass has drawn.
+    std::string render(uint32_t frame, const std::function<void(VkCommandBuffer)>& more = {});
 
     // Brings every pixel of the frame rendered last to the CPU and computes
     // the statistics from them, as a Full session does each frame. For a

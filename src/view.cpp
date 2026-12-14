@@ -157,6 +157,9 @@ struct Tile {
     float range[2] = {0, 1}; // watches: the values shown as black and white
     bool stale = true;       // the picture is older than the frame
     double refreshed = -1;
+    // The picture to make next time a frame is drawn in the window.
+    bool due = false;
+    Inspector::Preview job;
 };
 
 // How a watch's values are mapped to brightness.
@@ -430,13 +433,13 @@ private:
     bool needRender_ = false;
     bool lastFired_ = false;
     double nextFrameAt_ = 0;
-    double renderMs_ = 0;  // drawing the passes and their statistics
-    double pictureMs_ = 0; // making the pictures that were due
+    double renderMs_ = 0; // drawing the passes, their statistics and the pixel under the mouse
     // The pixel read back last, and what it was read from.
     PixelProbe probe_;
     size_t probePass_ = 0;
     int probeX_ = -1, probeY_ = -1;
     uint64_t probeSerial_ = 0;
+    uint64_t probeAsked_ = UINT64_MAX; // the frame the interface last wanted a pixel of
     uint64_t renderSerial_ = 1; // goes up whenever the pictures on the GPU change
     std::vector<std::pair<uint32_t, std::string>> triggers_; // frames a CAPTURE_IF fired on
 
@@ -842,8 +845,14 @@ void Viewer::renderFrame() {
     needRender_ = false;
     auto started = std::chrono::steady_clock::now();
     std::string firedBy;
+    // The pixel under the mouse is copied in the same submit as the frame.
+    Renderer* probed = nullptr;
+    if (probeAsked_ == renderSerial_ && probePass_ < session_->passes.size())
+        probed = session_->passes[probePass_].renderer.get();
     try {
-        firedBy = session_->render(frame_);
+        firedBy = session_->render(frame_, [&](VkCommandBuffer cmd) {
+            if (probed) probed->copyPixel(cmd, (uint32_t)std::max(probeX_, 0), (uint32_t)std::max(probeY_, 0));
+        });
     } catch (const std::exception& e) {
         error_ = std::string("error while rendering: ") + e.what();
         fprintf(stderr, "%s\n", error_.c_str());
@@ -852,6 +861,10 @@ void Viewer::renderFrame() {
     }
     renderMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     renderSerial_++;
+    if (probed) {
+        probe_ = probed->pixel();
+        probeSerial_ = renderSerial_;
+    }
     for (auto& tile : tiles_) tile.stale = true;
 
     if (!firedBy.empty()) {
@@ -871,14 +884,17 @@ void Viewer::renderFrame() {
 
 // Brings pictures up to date with the frame. The selected one follows every
 // frame; the small ones in the list follow a few times a second while playing.
+//
+// This decides which pictures are due and how; drawFrame() has them made on
+// the GPU, from the images the passes drew into, as part of the window's own
+// frame. No pixel comes to the CPU for them and nothing waits for them.
 void Viewer::refreshPictures(double now) {
     const Tile* current = selected();
-    std::vector<Inspector::Preview> jobs;
     for (auto& tile : tiles_) {
         if (!tile.stale) continue;
         if (playing_ && &tile != current && now - tile.refreshed < 0.25) continue;
         const SessionPass& pass = session_->passes[tile.pass];
-        Inspector::Preview job;
+        Inspector::Preview& job = tile.job;
         job.renderer = pass.renderer.get();
         job.layer = tile.watch;
         job.picture = &tile.picture.image;
@@ -910,14 +926,8 @@ void Viewer::refreshPictures(double now) {
         }
         tile.stale = false;
         tile.refreshed = now;
-        jobs.push_back(job);
+        tile.due = true;
     }
-    if (jobs.empty()) return;
-    // The pictures are made on the GPU from the images the passes drew into;
-    // no pixel comes to the CPU for them.
-    auto started = std::chrono::steady_clock::now();
-    host_.inspect().preview(jobs);
-    pictureMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 }
 
 // Writes the frame on screen the way `run` writes a capture.
@@ -1114,8 +1124,11 @@ void Viewer::tileList() {
 
 // Colour and watch values at one pixel of a pass, read back from the GPU. The
 // last answer is kept, so asking again for the same pixel of the same frame
-// costs nothing.
+// costs nothing, and renderFrame() has a pixel that is being looked at copied
+// along with each new frame. Only a pixel not asked for before takes a submit
+// of its own.
 const PixelProbe& Viewer::probeAt(size_t passIndex, int x, int y) {
+    probeAsked_ = renderSerial_;
     if (probeSerial_ != renderSerial_ || probePass_ != passIndex || probeX_ != x || probeY_ != y) {
         probe_ = session_->passes[passIndex].renderer->probe((uint32_t)std::max(x, 0), (uint32_t)std::max(y, 0));
         probeSerial_ = renderSerial_;
@@ -1649,7 +1662,7 @@ void Viewer::side() {
     ImGui::SeparatorText("Loaded");
     ImGui::PushTextWrapPos(0);
     for (auto& line : messages_) ImGui::TextDisabled("%s", line.c_str());
-    ImGui::TextDisabled("render  %.1f ms per frame, pictures %.1f ms", renderMs_, pictureMs_);
+    ImGui::TextDisabled("render  %.1f ms per frame", renderMs_);
     ImGui::TextDisabled("watching %zu files for changes", watcher_.size());
     ImGui::PopTextWrapPos();
 }
@@ -1702,6 +1715,15 @@ void Viewer::drawFrame(ImDrawData* data) {
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(commands_, &begin), "beginning a command buffer");
+    // The pictures that are due, before the interface that shows them.
+    std::vector<Inspector::Preview> jobs;
+    for (auto& tile : tiles_) {
+        if (!tile.due || jobs.size() == Inspector::kMaxPreviews) continue; // the rest next time
+        tile.due = false;
+        jobs.push_back(tile.job);
+    }
+    if (!jobs.empty()) host_.inspect().preview(commands_, jobs);
+
     Image target;
     target.image = swapchain_->images[index];
     transition(commands_, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);

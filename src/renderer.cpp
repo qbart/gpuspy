@@ -544,89 +544,82 @@ void Renderer::setTexture(const std::string& name, const Image& image) {
     }
 }
 
-Frame Renderer::render() {
-    draw();
-    return read();
-}
-
-void Renderer::draw() {
+void Renderer::draw(VkCommandBuffer cmd) {
     const uint32_t width = settings_.width, height = settings_.height;
     const uint32_t layers = (uint32_t)program_.watches.size();
     const bool watching = layers > 0;
 
-    gpu_.submit([&](VkCommandBuffer cmd) {
-        transition(cmd, color_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        transition(cmd, depth_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
-        if (watching) {
-            VkClearColorValue zero{};
-            VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
-            for (Image* image : {&watchValues_, &watchMeta_}) {
-                transition(cmd, *image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-                vkCmdClearColorImage(cmd, image->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
-                transition(cmd, *image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-            }
+    transition(cmd, color_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    transition(cmd, depth_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    if (watching) {
+        VkClearColorValue zero{};
+        VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+        for (Image* image : {&watchValues_, &watchMeta_}) {
+            transition(cmd, *image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            vkCmdClearColorImage(cmd, image->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+            transition(cmd, *image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
         }
+    }
 
-        VkRenderingAttachmentInfo colorAttachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        colorAttachment.imageView = color_.view;
-        colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        memcpy(colorAttachment.clearValue.color.float32, settings_.clearColor, sizeof(float) * 4);
-        VkRenderingAttachmentInfo depthAttachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        depthAttachment.imageView = depth_.view;
-        depthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-        depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        depthAttachment.clearValue.depthStencil = {1.0f, 0};
-        VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-        rendering.renderArea = {{0, 0}, {width, height}};
-        rendering.layerCount = 1;
-        rendering.colorAttachmentCount = 1;
-        rendering.pColorAttachments = &colorAttachment;
-        rendering.pDepthAttachment = &depthAttachment;
-        vkCmdBeginRendering(cmd, &rendering);
+    VkRenderingAttachmentInfo colorAttachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    colorAttachment.imageView = color_.view;
+    colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    memcpy(colorAttachment.clearValue.color.float32, settings_.clearColor, sizeof(float) * 4);
+    VkRenderingAttachmentInfo depthAttachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    depthAttachment.imageView = depth_.view;
+    depthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    depthAttachment.clearValue.depthStencil = {1.0f, 0};
+    VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    rendering.renderArea = {{0, 0}, {width, height}};
+    rendering.layerCount = 1;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachments = &colorAttachment;
+    rendering.pDepthAttachment = &depthAttachment;
+    vkCmdBeginRendering(cmd, &rendering);
 
-        for (uint32_t i = 0; i < vertexBuffers_.size(); i++) {
-            VkDeviceSize offset = 0;
-            vkCmdBindVertexBuffers(cmd, i, 1, &vertexBuffers_[i].buffer, &offset);
-        }
-        vkCmdBindIndexBuffer(cmd, indexBuffer_.buffer, 0, VK_INDEX_TYPE_UINT32);
-        for (uint32_t i = 0; i < sets_.size(); i++)
-            if (sets_[i])
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, i, 1,
-                                        &sets_[i], 0, nullptr);
-        if (pushConstants_)
-            for (auto& bp : buffers_)
-                if (bp.param == pushConstants_)
-                    vkCmdPushConstants(cmd, pipelineLayout_, kStages, 0, (uint32_t)bp.bytes.size(),
-                                       bp.bytes.data());
+    for (uint32_t i = 0; i < vertexBuffers_.size(); i++) {
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(cmd, i, 1, &vertexBuffers_[i].buffer, &offset);
+    }
+    vkCmdBindIndexBuffer(cmd, indexBuffer_.buffer, 0, VK_INDEX_TYPE_UINT32);
+    for (uint32_t i = 0; i < sets_.size(); i++)
+        if (sets_[i])
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, i, 1,
+                                    &sets_[i], 0, nullptr);
+    if (pushConstants_)
+        for (auto& bp : buffers_)
+            if (bp.param == pushConstants_)
+                vkCmdPushConstants(cmd, pipelineLayout_, kStages, 0, (uint32_t)bp.bytes.size(),
+                                   bp.bytes.data());
 
-        auto draw = [&](VkPipeline pipeline, VkDescriptorSet spySet) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-            if (spySet)
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                                        program_.spySet, 1, &spySet, 0, nullptr);
-            vkCmdDrawIndexed(cmd, indexCount_, 1, 0, 0, 0);
-        };
-        if (twoPass_) draw(depthPipeline_, spySetDisabled_);
-        draw(pipeline_, spySetEnabled_);
-        vkCmdEndRendering(cmd);
+    auto draw = [&](VkPipeline pipeline, VkDescriptorSet spySet) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        if (spySet)
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+                                    program_.spySet, 1, &spySet, 0, nullptr);
+        vkCmdDrawIndexed(cmd, indexCount_, 1, 0, 0, 0);
+    };
+    if (twoPass_) draw(depthPipeline_, spySetDisabled_);
+    draw(pipeline_, spySetEnabled_);
+    vkCmdEndRendering(cmd);
 
-        // Leave both targets readable as textures for the passes that follow,
-        // and the watch images settled for whoever reads them next.
-        if (watching) {
-            transition(cmd, watchValues_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-            transition(cmd, watchMeta_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-        }
-        transition(cmd, color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        transition(cmd, depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    });
+    // Leave both targets readable as textures for the passes that follow,
+    // and the watch images settled for whoever reads them next.
+    if (watching) {
+        transition(cmd, watchValues_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        transition(cmd, watchMeta_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+    }
+    transition(cmd, color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    transition(cmd, depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
-Frame Renderer::read() {
+void Renderer::copyFrame(VkCommandBuffer cmd) {
     const uint32_t width = settings_.width, height = settings_.height;
     const uint32_t layers = (uint32_t)program_.watches.size();
     const bool watching = layers > 0;
@@ -642,25 +635,27 @@ Frame Renderer::read() {
                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     }
 
-    gpu_.submit([&](VkCommandBuffer cmd) {
-        VkBufferImageCopy region{};
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageExtent = {width, height, 1};
-        transition(cmd, color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        vkCmdCopyImageToBuffer(cmd, color_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               colorReadback_.buffer, 1, &region);
-        transition(cmd, color_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        if (watching) {
-            region.imageSubresource.layerCount = layers;
-            vkCmdCopyImageToBuffer(cmd, watchValues_.image, VK_IMAGE_LAYOUT_GENERAL,
-                                   valuesReadback_.buffer, 1, &region);
-            vkCmdCopyImageToBuffer(cmd, watchMeta_.image, VK_IMAGE_LAYOUT_GENERAL,
-                                   metaReadback_.buffer, 1, &region);
-        }
-    });
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {width, height, 1};
+    transition(cmd, color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    vkCmdCopyImageToBuffer(cmd, color_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           colorReadback_.buffer, 1, &region);
+    transition(cmd, color_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (watching) {
+        region.imageSubresource.layerCount = layers;
+        vkCmdCopyImageToBuffer(cmd, watchValues_.image, VK_IMAGE_LAYOUT_GENERAL,
+                               valuesReadback_.buffer, 1, &region);
+        vkCmdCopyImageToBuffer(cmd, watchMeta_.image, VK_IMAGE_LAYOUT_GENERAL,
+                               metaReadback_.buffer, 1, &region);
+    }
+}
 
+Frame Renderer::frame() {
+    const uint32_t width = settings_.width, height = settings_.height;
+    const uint32_t layers = (uint32_t)program_.watches.size();
     Frame frame;
     frame.width = width;
     frame.height = height;
@@ -691,44 +686,45 @@ Frame Renderer::read() {
     return frame;
 }
 
-PixelProbe Renderer::probe(uint32_t x, uint32_t y) {
+void Renderer::copyPixel(VkCommandBuffer cmd, uint32_t x, uint32_t y) {
+    const uint32_t layers = (uint32_t)program_.watches.size();
+    probeInside_ = x < settings_.width && y < settings_.height;
+    if (!probeInside_) return;
+
+    // One pixel of the colour target, then one of every layer of both watch
+    // images, each at its own place in a small buffer.
+    const VkDeviceSize valuesAt = 16, metaAt = valuesAt + (VkDeviceSize)layers * 16;
+    if (!probeReadback_.buffer)
+        probeReadback_ = gpu_.createBuffer(metaAt + (VkDeviceSize)layers * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageOffset = {(int32_t)x, (int32_t)y, 0};
+    region.imageExtent = {1, 1, 1};
+    transition(cmd, color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    vkCmdCopyImageToBuffer(cmd, color_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, probeReadback_.buffer, 1,
+                           &region);
+    transition(cmd, color_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (layers) {
+        region.imageSubresource.layerCount = layers;
+        region.bufferOffset = valuesAt;
+        vkCmdCopyImageToBuffer(cmd, watchValues_.image, VK_IMAGE_LAYOUT_GENERAL, probeReadback_.buffer, 1,
+                               &region);
+        region.bufferOffset = metaAt;
+        vkCmdCopyImageToBuffer(cmd, watchMeta_.image, VK_IMAGE_LAYOUT_GENERAL, probeReadback_.buffer, 1,
+                               &region);
+    }
+}
+
+PixelProbe Renderer::pixel() {
     const uint32_t layers = (uint32_t)program_.watches.size();
     PixelProbe out;
     out.floatColor = settings_.colorFormat == ColorFormat::Rgba32f;
     out.values.assign((size_t)layers * 4, 0.0f);
     out.covered.assign(layers, 0);
-    if (x >= settings_.width || y >= settings_.height) return out;
+    if (!probeInside_) return out;
 
-    // One pixel of the colour target, then one of every layer of both watch
-    // images, each at its own place in a small buffer.
-    const VkDeviceSize valuesAt = 16, metaAt = valuesAt + (VkDeviceSize)layers * 16;
-    const VkDeviceSize size = metaAt + (VkDeviceSize)layers * 4;
-    if (probeReadback_.size < size) {
-        gpu_.destroy(probeReadback_);
-        probeReadback_ = gpu_.createBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
-    }
-    gpu_.submit([&](VkCommandBuffer cmd) {
-        VkBufferImageCopy region{};
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageOffset = {(int32_t)x, (int32_t)y, 0};
-        region.imageExtent = {1, 1, 1};
-        transition(cmd, color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        vkCmdCopyImageToBuffer(cmd, color_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               probeReadback_.buffer, 1, &region);
-        transition(cmd, color_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        if (layers) {
-            region.imageSubresource.layerCount = layers;
-            region.bufferOffset = valuesAt;
-            vkCmdCopyImageToBuffer(cmd, watchValues_.image, VK_IMAGE_LAYOUT_GENERAL,
-                                   probeReadback_.buffer, 1, &region);
-            region.bufferOffset = metaAt;
-            vkCmdCopyImageToBuffer(cmd, watchMeta_.image, VK_IMAGE_LAYOUT_GENERAL,
-                                   probeReadback_.buffer, 1, &region);
-        }
-    });
-
+    const size_t valuesAt = 16, metaAt = valuesAt + (size_t)layers * 16;
     const uint8_t* bytes = (const uint8_t*)probeReadback_.mapped;
     if (out.floatColor) memcpy(out.colorFloat, bytes, 16);
     else memcpy(out.color, bytes, 4);
@@ -741,6 +737,11 @@ PixelProbe Renderer::probe(uint32_t x, uint32_t y) {
         }
     }
     return out;
+}
+
+PixelProbe Renderer::probe(uint32_t x, uint32_t y) {
+    gpu_.submit([&](VkCommandBuffer cmd) { copyPixel(cmd, x, y); });
+    return pixel();
 }
 
 } // namespace gpuspy

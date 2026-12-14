@@ -428,14 +428,19 @@ int check(Host& host, const std::string& projectPath, uint32_t frames) {
         // Spread over the whole run when it is longer than what is checked.
         const uint32_t frame = count > 1 ? (uint32_t)((uint64_t)index * (session.project.frames - 1) / (count - 1)) : 0;
         session.render(frame);
-        for (auto& pass : session.passes) {
+        // The statistics of every pass in one batch, as the window asks for them.
+        std::vector<const Renderer*> renderers;
+        for (auto& pass : session.passes) renderers.push_back(pass.renderer.get());
+        gpu.submit([&](VkCommandBuffer cmd) { inspector.recordStats(cmd, renderers); });
+        for (size_t p = 0; p < session.passes.size(); p++) {
+            SessionPass& pass = session.passes[p];
             Renderer& renderer = *pass.renderer;
             const Frame& full = pass.frame;
             const size_t pixels = (size_t)full.width * full.height;
             const std::string where = "frame " + std::to_string(frame) + ", " + pass.pass->name;
 
             std::vector<WatchResult> kinds;
-            std::vector<WatchStats> fromGpu = inspector.stats(renderer, kinds);
+            std::vector<WatchStats> fromGpu = inspector.readStats(p, kinds);
             for (size_t i = 0; i < fromGpu.size(); i++) {
                 const WatchStats& g = fromGpu[i];
                 const WatchStats& c = pass.stats[i];
@@ -476,8 +481,9 @@ int check(Host& host, const std::string& projectPath, uint32_t frames) {
                     previewRange(full.watches[layer], pass.stats[layer], job.range);
                     previewPixels(full.watches[layer], job.range, expected.data());
                 }
-                inspector.preview({job});
+                // Made and copied back in one submit, as the window makes and shows them.
                 gpu.submit([&](VkCommandBuffer cmd) {
+                    inspector.preview(cmd, {job});
                     transition(cmd, picture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                     VkBufferImageCopy region{};
