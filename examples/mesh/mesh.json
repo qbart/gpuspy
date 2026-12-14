@@ -1,0 +1,22 @@
+// Runs mesh.slang on a slowly spinning sphere.
+//   gpuspy inspect examples/mesh/mesh.json    lists the shader's inputs
+//   gpuspy run examples/mesh/mesh.json        renders it and captures the watches
+{
+  "shader": "mesh.slang",
+  "size": [512, 512],
+  "mesh": "sphere",
+  "clearColor": [0.02, 0.02, 0.03, 1],
+
+  "camera": { "distance": 3.2, "yaw": 35, "pitch": 20, "fov": 45 },
+  "model": { "spinY": 45 },
+
+  // Shader input -> value. "@name" is a value gpuspy computes every frame.
+  "inputs": {
+    "camera.viewProj": "@viewProj",
+    "camera.position": "@cameraPosition",
+    "camera.time": "@time",
+    "draw.model": "@model",
+    "draw.tint": [1.0, 0.95, 0.9, 1.0],
+    "albedoMap": "checker"
+  }
+}

@@ -1,0 +1,125 @@
+// One pass: renders one shader on one mesh into an offscreen target and reads
+// back the colour image and every watched value.
+#pragma once
+#include "gpu.h"
+#include "mesh.h"
+#include "shader.h"
+
+#include <map>
+#include <string>
+#include <vector>
+
+namespace gpuspy {
+
+struct TextureData {
+    uint32_t width = 0, height = 0;
+    std::vector<uint8_t> rgba; // 8 bits per channel
+    bool srgb = true;
+};
+
+enum class CullMode { None, Back, Front };
+enum class ColorFormat { Rgba8, Rgba8Srgb, Rgba32f };
+
+struct RenderSettings {
+    uint32_t width = 512, height = 512;
+    ColorFormat colorFormat = ColorFormat::Rgba8Srgb;
+    CullMode cull = CullMode::Back;
+    float clearColor[4] = {0, 0, 0, 1};
+    // Shader vertex input name -> mesh stream name, for inputs that cannot be
+    // matched automatically.
+    std::map<std::string, std::string> vertexMap;
+};
+
+// Value kinds written by gpuspy.slang.
+enum class WatchKind : uint32_t { None = 0, Float = 1, Int = 2, Uint = 3, Bool = 4, Trigger = 5 };
+
+struct WatchResult {
+    Watch watch;
+    WatchKind kind = WatchKind::None; // None when no pixel executed the watch
+    uint32_t components = 0;
+    std::vector<float> values;    // width * height * 4
+    std::vector<uint8_t> covered; // width * height, 1 where the watch was executed
+};
+
+struct Frame {
+    uint32_t width = 0, height = 0;
+    std::vector<uint8_t> color;    // RGBA8 targets: the stored bytes
+    std::vector<float> colorFloat; // RGBA32F targets
+    std::vector<WatchResult> watches;
+};
+
+class Renderer {
+public:
+    Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
+             const RenderSettings& settings);
+    ~Renderer();
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
+
+    // Sets a value inside a uniform buffer or the push constants by its path
+    // ("camera.viewProj"). Matrices are given row by row. Throws when the path
+    // does not exist or the number of values does not match the type.
+    void setUniform(const std::string& path, const std::vector<double>& values);
+    void setTexture(const std::string& name, const TextureData& texture);
+    // Binds an image owned by someone else, typically colorTarget() or
+    // depthTarget() of a renderer that runs earlier in the frame. That
+    // renderer has to outlive this one's use of it.
+    void setTexture(const std::string& name, const Image& image);
+
+    // What render() draws into. After render() both can be sampled.
+    const Image& colorTarget() const { return color_; }
+    const Image& depthTarget() const { return depth_; }
+    const ShaderProgram& program() const { return program_; }
+
+    Frame render();
+
+    // False when the shader writes depth itself. Watches then record the last
+    // fragment drawn at each pixel rather than the visible one.
+    bool watchesVisibleFragmentOnly() const { return twoPass_ || program_.watches.empty(); }
+
+private:
+    struct BufferParam {
+        const ShaderParam* param;
+        Buffer buffer;              // uniform buffers
+        std::vector<uint8_t> bytes; // push constants
+    };
+
+    VkPipeline createPipeline(VkShaderModule fragment, VkCompareOp depthCompare, bool depthWrite,
+                              bool colorWrite);
+    void writeTextureDescriptor(const ShaderParam& param, VkImageView view);
+    void destroyAll();
+
+    Gpu& gpu_;
+    ShaderProgram program_;
+    RenderSettings settings_;
+    VkFormat colorFormat_ = VK_FORMAT_UNDEFINED;
+
+    Image color_, depth_, watchValues_, watchMeta_;
+    Buffer colorReadback_, valuesReadback_, metaReadback_;
+    Buffer spyEnabled_, spyDisabled_;
+
+    std::vector<VkDescriptorSetLayout> setLayouts_;
+    std::vector<VkDescriptorSet> sets_; // by set index; null for unused sets
+    VkDescriptorSet spySetEnabled_ = VK_NULL_HANDLE, spySetDisabled_ = VK_NULL_HANDLE;
+    VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
+    VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
+    VkShaderModule vertexModule_ = VK_NULL_HANDLE, fragmentModule_ = VK_NULL_HANDLE;
+    VkShaderModule fragmentEarlyModule_ = VK_NULL_HANDLE;
+    VkPipeline pipeline_ = VK_NULL_HANDLE;        // the only pipeline, or the watch pass
+    VkPipeline depthPipeline_ = VK_NULL_HANDLE;   // depth pre-pass when watching
+    bool twoPass_ = false;
+    VkSampler sampler_ = VK_NULL_HANDLE;
+    Image whiteTexture_;
+    std::map<std::string, Image> textures_;
+
+    std::vector<BufferParam> buffers_;
+    const ShaderParam* pushConstants_ = nullptr;
+
+    std::vector<Buffer> vertexBuffers_;
+    std::vector<VkVertexInputBindingDescription> vertexBindings_;
+    std::vector<VkVertexInputAttributeDescription> vertexAttributes_;
+    Buffer indexBuffer_;
+    uint32_t indexCount_ = 0;
+};
+
+} // namespace gpuspy

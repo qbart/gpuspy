@@ -1,0 +1,105 @@
+// Compiles a Slang shader to SPIR-V and describes everything the host has to
+// provide to run it: uniform values, textures, vertex attributes, and the
+// watches declared with the gpuspy.slang macros.
+#pragma once
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace gpuspy {
+
+struct CompileError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+enum class ScalarKind { Float, Int, Uint, Bool };
+
+// A scalar, vector or matrix inside a uniform buffer or the push constants.
+struct UniformField {
+    std::string path;        // e.g. "camera.viewProj"
+    uint32_t offset = 0;     // bytes from the start of the buffer
+    ScalarKind scalar = ScalarKind::Float;
+    uint32_t rows = 1;       // 1 for scalars and vectors
+    uint32_t cols = 1;       // component count for vectors
+    uint32_t count = 1;      // array length, 1 when not an array
+    uint32_t stride = 0;     // bytes between array elements
+    uint32_t matrixStride = 0; // bytes between matrix rows (or columns when column-major)
+
+    uint32_t componentCount() const { return rows * cols * count; }
+    std::string typeName() const;
+};
+
+enum class ParamKind {
+    UniformBuffer,   // ConstantBuffer<T>
+    PushConstants,   // [[vk::push_constant]] T
+    Texture,         // Texture2D
+    Sampler,         // SamplerState
+    CombinedTexture, // Sampler2D
+    Unsupported,
+};
+
+struct ShaderParam {
+    std::string name;
+    ParamKind kind = ParamKind::Unsupported;
+    std::string typeName;
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint32_t size = 0;                // bytes, for buffers
+    std::vector<UniformField> fields; // for buffers
+};
+
+struct VertexInput {
+    std::string name;      // field name in the shader, e.g. "position"
+    std::string semantic;  // HLSL-style semantic if one was given, e.g. "POSITION"
+    uint32_t semanticIndex = 0;
+    uint32_t location = 0;
+    ScalarKind scalar = ScalarKind::Float;
+    uint32_t components = 1;
+};
+
+struct Watch {
+    std::string name;  // the watched expression, or the name given to WATCH_AS
+    uint32_t line = 0;
+    bool trigger = false; // declared with CAPTURE_IF
+    uint32_t hash = 0;
+    uint32_t layer = 0;   // layer of the watch images this value is written to
+};
+
+struct ShaderProgram {
+    std::string path;
+    std::vector<uint32_t> vertexSpirv;
+    std::vector<uint32_t> fragmentSpirv;
+    std::vector<ShaderParam> params;
+    std::vector<VertexInput> vertexInputs;
+    std::vector<Watch> watches;
+    uint32_t spySet = 0;           // descriptor set of the watch images, if there are watches
+    uint32_t colorOutputCount = 0;
+    bool columnMajor = false;
+    std::vector<std::string> dependencies; // every source file the shader was built from
+    std::string warnings;                  // compiler output of a successful build, if any
+
+    const ShaderParam* findParam(const std::string& name) const;
+};
+
+struct CompileOptions {
+    bool columnMajor = false;              // matrix layout in buffers
+    std::vector<std::string> searchPaths;  // extra #include / import directories
+};
+
+class Compiler {
+public:
+    Compiler();
+    ~Compiler();
+    Compiler(const Compiler&) = delete;
+    Compiler& operator=(const Compiler&) = delete;
+
+    // Throws CompileError carrying the compiler diagnostics.
+    ShaderProgram compile(const std::string& path, const CompileOptions& options = {});
+
+private:
+    struct Impl;
+    Impl* impl_;
+};
+
+} // namespace gpuspy

@@ -1,0 +1,670 @@
+#include "renderer.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace gpuspy {
+namespace {
+
+const VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
+const VkFormat kValuesFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
+const VkFormat kMetaFormat = VK_FORMAT_R32_UINT;
+const VkShaderStageFlags kStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+// Layout of GpuspyParams in gpuspy.slang.
+struct SpyParams {
+    uint32_t enabled;
+    uint32_t layerCount;
+};
+
+VkShaderModule createModule(Gpu& gpu, const std::vector<uint32_t>& code) {
+    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    info.codeSize = code.size() * 4;
+    info.pCode = code.data();
+    VkShaderModule module;
+    check(vkCreateShaderModule(gpu.device, &info, nullptr, &module), "creating a shader module");
+    return module;
+}
+
+// Adds the EarlyFragmentTests execution mode to a fragment shader, so that
+// fragments failing the depth test never run (and never write a watch).
+// Returns false, leaving the code untouched, when the shader writes depth
+// itself: the two cannot be combined.
+bool addEarlyFragmentTests(std::vector<uint32_t>& code) {
+    const uint32_t opEntryPoint = 15, opExecutionMode = 16;
+    const uint32_t modelFragment = 4, modeEarlyFragmentTests = 9, modeDepthReplacing = 12;
+    uint32_t entry = 0;
+    size_t insertAt = 0;
+    bool alreadyEarly = false;
+    for (size_t i = 5; i < code.size();) {
+        uint32_t op = code[i] & 0xffff, words = code[i] >> 16;
+        if (words == 0 || i + words > code.size()) break;
+        if (op == opEntryPoint) {
+            if (code[i + 1] == modelFragment) entry = code[i + 2];
+            insertAt = i + words; // execution modes go after the last entry point
+        } else if (op == opExecutionMode && code[i + 1] == entry) {
+            if (code[i + 2] == modeDepthReplacing) return false;
+            if (code[i + 2] == modeEarlyFragmentTests) alreadyEarly = true;
+        }
+        i += words;
+    }
+    if (!entry || !insertAt) return false;
+    if (!alreadyEarly) {
+        uint32_t instruction[3] = {(3u << 16) | opExecutionMode, entry, modeEarlyFragmentTests};
+        code.insert(code.begin() + (ptrdiff_t)insertAt, instruction, instruction + 3);
+    }
+    return true;
+}
+
+VkFormat floatFormat(uint32_t components) {
+    switch (components) {
+    case 1: return VK_FORMAT_R32_SFLOAT;
+    case 2: return VK_FORMAT_R32G32_SFLOAT;
+    case 3: return VK_FORMAT_R32G32B32_SFLOAT;
+    default: return VK_FORMAT_R32G32B32A32_SFLOAT;
+    }
+}
+
+Image uploadTexture(Gpu& gpu, const TextureData& texture) {
+    if (texture.width == 0 || texture.height == 0 ||
+        texture.rgba.size() != (size_t)texture.width * texture.height * 4)
+        throw GpuError("texture data does not match its size");
+    Image image = gpu.createImage(texture.width, texture.height, 1,
+                                  texture.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                  VK_IMAGE_ASPECT_COLOR_BIT, false);
+    Buffer staging = gpu.createBuffer(texture.rgba.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    memcpy(staging.mapped, texture.rgba.data(), texture.rgba.size());
+    gpu.submit([&](VkCommandBuffer cmd) {
+        transition(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {texture.width, texture.height, 1};
+        vkCmdCopyBufferToImage(cmd, staging.buffer, image.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        transition(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    });
+    gpu.destroy(staging);
+    return image;
+}
+
+} // namespace
+
+Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
+                   const RenderSettings& settings)
+    : gpu_(gpu), program_(program), settings_(settings) {
+    try {
+        const uint32_t width = settings_.width, height = settings_.height;
+        const uint32_t layers = (uint32_t)program_.watches.size();
+        const bool watching = layers > 0;
+
+        if (program_.colorOutputCount != 1)
+            throw GpuError("the fragment shader must return exactly one colour (it returns " +
+                           std::to_string(program_.colorOutputCount) + ")");
+        if (layers > gpu_.properties.limits.maxImageArrayLayers)
+            throw GpuError("the shader has " + std::to_string(layers) + " watches but this device "
+                           "supports at most " + std::to_string(gpu_.properties.limits.maxImageArrayLayers));
+        for (auto& p : program_.params)
+            if (p.kind == ParamKind::Unsupported)
+                throw GpuError("shader parameter '" + p.name + "' of type '" + p.typeName +
+                               "' is not supported yet (supported: ConstantBuffer, push constants, "
+                               "Texture2D, Sampler2D, SamplerState)");
+
+        colorFormat_ = settings_.colorFormat == ColorFormat::Rgba8       ? VK_FORMAT_R8G8B8A8_UNORM
+                       : settings_.colorFormat == ColorFormat::Rgba8Srgb ? VK_FORMAT_R8G8B8A8_SRGB
+                                                                         : VK_FORMAT_R32G32B32A32_SFLOAT;
+        const uint32_t colorBytes = settings_.colorFormat == ColorFormat::Rgba32f ? 16 : 4;
+
+        // Render targets and the buffers they are read back into.
+        color_ = gpu_.createImage(width, height, 1, colorFormat_,
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                      VK_IMAGE_USAGE_SAMPLED_BIT, // later passes can read it
+                                  VK_IMAGE_ASPECT_COLOR_BIT, false);
+        depth_ = gpu_.createImage(width, height, 1, kDepthFormat,
+                                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                  VK_IMAGE_ASPECT_DEPTH_BIT, false);
+        colorReadback_ = gpu_.createBuffer((VkDeviceSize)width * height * colorBytes,
+                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        if (watching) {
+            VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            watchValues_ = gpu_.createImage(width, height, layers, kValuesFormat, usage,
+                                            VK_IMAGE_ASPECT_COLOR_BIT, true);
+            watchMeta_ = gpu_.createImage(width, height, layers, kMetaFormat, usage,
+                                          VK_IMAGE_ASPECT_COLOR_BIT, true);
+            valuesReadback_ = gpu_.createBuffer((VkDeviceSize)width * height * layers * 16,
+                                                VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            metaReadback_ = gpu_.createBuffer((VkDeviceSize)width * height * layers * 4,
+                                              VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            spyEnabled_ = gpu_.createBuffer(sizeof(SpyParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+            spyDisabled_ = gpu_.createBuffer(sizeof(SpyParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+            SpyParams on{1, layers}, off{0, layers};
+            memcpy(spyEnabled_.mapped, &on, sizeof on);
+            memcpy(spyDisabled_.mapped, &off, sizeof off);
+        }
+
+        // Descriptor set layouts, built from the shader's reflection data.
+        uint32_t setCount = watching ? program_.spySet + 1 : 0;
+        for (auto& p : program_.params)
+            if (p.kind != ParamKind::PushConstants) setCount = std::max(setCount, p.set + 1);
+        if (setCount > gpu_.properties.limits.maxBoundDescriptorSets)
+            throw GpuError("the shader needs " + std::to_string(setCount) +
+                           " descriptor sets but this device supports " +
+                           std::to_string(gpu_.properties.limits.maxBoundDescriptorSets));
+
+        std::vector<std::vector<VkDescriptorSetLayoutBinding>> bindings(setCount);
+        std::map<VkDescriptorType, uint32_t> descriptorCounts;
+        auto addBinding = [&](uint32_t set, uint32_t binding, VkDescriptorType type) {
+            bindings[set].push_back({binding, type, 1, kStages, nullptr});
+            descriptorCounts[type]++;
+        };
+        for (auto& p : program_.params) {
+            switch (p.kind) {
+            case ParamKind::UniformBuffer:
+                addBinding(p.set, p.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+                break;
+            case ParamKind::Texture:
+                addBinding(p.set, p.binding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+                break;
+            case ParamKind::Sampler:
+                addBinding(p.set, p.binding, VK_DESCRIPTOR_TYPE_SAMPLER);
+                break;
+            case ParamKind::CombinedTexture:
+                addBinding(p.set, p.binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                break;
+            default:
+                break;
+            }
+        }
+        if (watching) {
+            addBinding(program_.spySet, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+            addBinding(program_.spySet, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+            addBinding(program_.spySet, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        }
+        for (auto& setBindings : bindings) {
+            VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            info.bindingCount = (uint32_t)setBindings.size();
+            info.pBindings = setBindings.data();
+            VkDescriptorSetLayout layout;
+            check(vkCreateDescriptorSetLayout(gpu_.device, &info, nullptr, &layout),
+                  "creating a descriptor set layout");
+            setLayouts_.push_back(layout);
+        }
+
+        for (auto& p : program_.params)
+            if (p.kind == ParamKind::PushConstants) {
+                if (pushConstants_) throw GpuError("only one push constant block is supported");
+                pushConstants_ = &p;
+            }
+        VkPushConstantRange pushRange{kStages, 0, 0};
+        if (pushConstants_) pushRange.size = (pushConstants_->size + 3) & ~3u;
+        VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        layoutInfo.setLayoutCount = (uint32_t)setLayouts_.size();
+        layoutInfo.pSetLayouts = setLayouts_.data();
+        layoutInfo.pushConstantRangeCount = pushConstants_ ? 1 : 0;
+        layoutInfo.pPushConstantRanges = &pushRange;
+        check(vkCreatePipelineLayout(gpu_.device, &layoutInfo, nullptr, &pipelineLayout_),
+              "creating the pipeline layout");
+
+        // Descriptor sets. The watch set exists twice: once with watching
+        // switched on and once switched off for the depth pre-pass.
+        if (watching) {
+            descriptorCounts[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER]++;
+            descriptorCounts[VK_DESCRIPTOR_TYPE_STORAGE_IMAGE] += 2;
+        }
+        std::vector<VkDescriptorPoolSize> poolSizes;
+        for (auto& [type, count] : descriptorCounts) poolSizes.push_back({type, count});
+        if (!poolSizes.empty()) {
+            VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            poolInfo.maxSets = setCount + 1;
+            poolInfo.poolSizeCount = (uint32_t)poolSizes.size();
+            poolInfo.pPoolSizes = poolSizes.data();
+            check(vkCreateDescriptorPool(gpu_.device, &poolInfo, nullptr, &descriptorPool_),
+                  "creating the descriptor pool");
+        }
+        auto allocateSet = [&](uint32_t set) {
+            VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            info.descriptorPool = descriptorPool_;
+            info.descriptorSetCount = 1;
+            info.pSetLayouts = &setLayouts_[set];
+            VkDescriptorSet result;
+            check(vkAllocateDescriptorSets(gpu_.device, &info, &result), "allocating a descriptor set");
+            return result;
+        };
+        sets_.assign(setCount, VK_NULL_HANDLE);
+        for (uint32_t i = 0; i < setCount; i++) {
+            if (bindings[i].empty()) continue;
+            if (watching && i == program_.spySet) {
+                spySetEnabled_ = allocateSet(i);
+                spySetDisabled_ = allocateSet(i);
+            } else {
+                sets_[i] = allocateSet(i);
+            }
+        }
+
+        VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        samplerInfo.magFilter = samplerInfo.minFilter = VK_FILTER_LINEAR;
+        samplerInfo.addressModeU = samplerInfo.addressModeV = samplerInfo.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        check(vkCreateSampler(gpu_.device, &samplerInfo, nullptr, &sampler_), "creating the sampler");
+        whiteTexture_ = uploadTexture(gpu_, {1, 1, {255, 255, 255, 255}, false});
+
+        // Every binding gets something valid up front: zeroed uniform buffers
+        // and a white texture, until the caller provides real inputs.
+        for (auto& p : program_.params) {
+            if (p.kind == ParamKind::UniformBuffer) {
+                BufferParam bp{&p, gpu_.createBuffer(std::max<uint32_t>(p.size, 16),
+                                                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT), {}};
+                VkDescriptorBufferInfo bufferInfo{bp.buffer.buffer, 0, VK_WHOLE_SIZE};
+                VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                write.dstSet = sets_[p.set];
+                write.dstBinding = p.binding;
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                write.pBufferInfo = &bufferInfo;
+                vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
+                buffers_.push_back(std::move(bp));
+            } else if (p.kind == ParamKind::PushConstants) {
+                buffers_.push_back({&p, {}, std::vector<uint8_t>((p.size + 3) & ~3u, 0)});
+            } else if (p.kind == ParamKind::Sampler) {
+                VkDescriptorImageInfo imageInfo{sampler_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+                VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                write.dstSet = sets_[p.set];
+                write.dstBinding = p.binding;
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+                write.pImageInfo = &imageInfo;
+                vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
+            } else {
+                writeTextureDescriptor(p, whiteTexture_.view);
+            }
+        }
+        if (watching) {
+            for (bool enabled : {true, false}) {
+                VkDescriptorSet set = enabled ? spySetEnabled_ : spySetDisabled_;
+                VkDescriptorBufferInfo bufferInfo{(enabled ? spyEnabled_ : spyDisabled_).buffer, 0,
+                                                  VK_WHOLE_SIZE};
+                VkDescriptorImageInfo valuesInfo{VK_NULL_HANDLE, watchValues_.view, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorImageInfo metaInfo{VK_NULL_HANDLE, watchMeta_.view, VK_IMAGE_LAYOUT_GENERAL};
+                VkWriteDescriptorSet writes[3] = {};
+                for (int i = 0; i < 3; i++) {
+                    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    writes[i].dstSet = set;
+                    writes[i].dstBinding = (uint32_t)i;
+                    writes[i].descriptorCount = 1;
+                }
+                writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                writes[0].pBufferInfo = &bufferInfo;
+                writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                writes[1].pImageInfo = &valuesInfo;
+                writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                writes[2].pImageInfo = &metaInfo;
+                vkUpdateDescriptorSets(gpu_.device, 3, writes, 0, nullptr);
+            }
+        }
+
+        // Vertex data: one buffer per mesh stream the shader reads.
+        std::map<std::string, uint32_t> streamBinding;
+        for (auto& input : program_.vertexInputs) {
+            std::string streamName;
+            auto mapped = settings_.vertexMap.find(input.name);
+            if (mapped != settings_.vertexMap.end()) streamName = mapped->second;
+            else streamName = guessStream(input.name, input.semantic, input.semanticIndex);
+            const MeshStream* stream = streamName.empty() ? nullptr : mesh.find(streamName);
+            if (!stream)
+                throw GpuError("vertex input '" + input.name + "' (location " +
+                               std::to_string(input.location) + ") " +
+                               (streamName.empty() ? "could not be matched to a mesh attribute"
+                                                   : "needs the mesh attribute '" + streamName + "', which the mesh does not have") +
+                               "; the mesh provides: " + mesh.streamNames() +
+                               ". Map it in the project file: \"vertex\": {\"" + input.name +
+                               "\": \"<attribute>\"}");
+            if (input.scalar != ScalarKind::Float)
+                throw GpuError("vertex input '" + input.name + "' must be a float type");
+            auto [it, isNew] = streamBinding.try_emplace(streamName, (uint32_t)vertexBuffers_.size());
+            if (isNew) {
+                Buffer buffer = gpu_.createBuffer(stream->data.size() * sizeof(float),
+                                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+                memcpy(buffer.mapped, stream->data.data(), stream->data.size() * sizeof(float));
+                vertexBuffers_.push_back(buffer);
+                vertexBindings_.push_back({it->second, stream->components * (uint32_t)sizeof(float),
+                                           VK_VERTEX_INPUT_RATE_VERTEX});
+            }
+            vertexAttributes_.push_back({input.location, it->second, floatFormat(stream->components), 0});
+        }
+        indexCount_ = (uint32_t)mesh.indices.size();
+        indexBuffer_ = gpu_.createBuffer(mesh.indices.size() * sizeof(uint32_t),
+                                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        memcpy(indexBuffer_.mapped, mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
+
+        // Pipelines. When watching, a depth pre-pass runs first and the real
+        // pass then tests for equal depth with early fragment tests, so exactly
+        // the visible fragment of each pixel writes its watches.
+        vertexModule_ = createModule(gpu_, program_.vertexSpirv);
+        fragmentModule_ = createModule(gpu_, program_.fragmentSpirv);
+        std::vector<uint32_t> early = program_.fragmentSpirv;
+        twoPass_ = watching && addEarlyFragmentTests(early);
+        if (twoPass_) {
+            fragmentEarlyModule_ = createModule(gpu_, early);
+            depthPipeline_ = createPipeline(fragmentModule_, VK_COMPARE_OP_LESS, true, false);
+            pipeline_ = createPipeline(fragmentEarlyModule_, VK_COMPARE_OP_EQUAL, false, true);
+        } else {
+            pipeline_ = createPipeline(fragmentModule_, VK_COMPARE_OP_LESS, true, true);
+        }
+    } catch (...) {
+        destroyAll();
+        throw;
+    }
+}
+
+Renderer::~Renderer() { destroyAll(); }
+
+void Renderer::destroyAll() {
+    VkDevice device = gpu_.device;
+    vkDeviceWaitIdle(device);
+    if (pipeline_) vkDestroyPipeline(device, pipeline_, nullptr);
+    if (depthPipeline_) vkDestroyPipeline(device, depthPipeline_, nullptr);
+    if (vertexModule_) vkDestroyShaderModule(device, vertexModule_, nullptr);
+    if (fragmentModule_) vkDestroyShaderModule(device, fragmentModule_, nullptr);
+    if (fragmentEarlyModule_) vkDestroyShaderModule(device, fragmentEarlyModule_, nullptr);
+    if (pipelineLayout_) vkDestroyPipelineLayout(device, pipelineLayout_, nullptr);
+    if (descriptorPool_) vkDestroyDescriptorPool(device, descriptorPool_, nullptr);
+    for (auto layout : setLayouts_) vkDestroyDescriptorSetLayout(device, layout, nullptr);
+    if (sampler_) vkDestroySampler(device, sampler_, nullptr);
+    for (auto& [name, image] : textures_) gpu_.destroy(image);
+    gpu_.destroy(whiteTexture_);
+    for (auto& bp : buffers_) gpu_.destroy(bp.buffer);
+    for (auto& b : vertexBuffers_) gpu_.destroy(b);
+    for (Buffer* b : {&indexBuffer_, &colorReadback_, &valuesReadback_, &metaReadback_, &spyEnabled_,
+                      &spyDisabled_})
+        gpu_.destroy(*b);
+    for (Image* im : {&color_, &depth_, &watchValues_, &watchMeta_}) gpu_.destroy(*im);
+    pipeline_ = depthPipeline_ = VK_NULL_HANDLE;
+    vertexModule_ = fragmentModule_ = fragmentEarlyModule_ = VK_NULL_HANDLE;
+    pipelineLayout_ = VK_NULL_HANDLE;
+    descriptorPool_ = VK_NULL_HANDLE;
+    sampler_ = VK_NULL_HANDLE;
+    setLayouts_.clear();
+    textures_.clear();
+    buffers_.clear();
+    vertexBuffers_.clear();
+}
+
+VkPipeline Renderer::createPipeline(VkShaderModule fragment, VkCompareOp depthCompare,
+                                    bool depthWrite, bool colorWrite) {
+    VkPipelineShaderStageCreateInfo stages[2] = {};
+    stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vertexModule_;
+    stages[0].pName = "main";
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fragment;
+    stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vertexInput.vertexBindingDescriptionCount = (uint32_t)vertexBindings_.size();
+    vertexInput.pVertexBindingDescriptions = vertexBindings_.data();
+    vertexInput.vertexAttributeDescriptionCount = (uint32_t)vertexAttributes_.size();
+    vertexInput.pVertexAttributeDescriptions = vertexAttributes_.data();
+
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    VkViewport viewport{0, 0, (float)settings_.width, (float)settings_.height, 0, 1};
+    VkRect2D scissor{{0, 0}, {settings_.width, settings_.height}};
+    VkPipelineViewportStateCreateInfo viewportState{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewportState.viewportCount = 1;
+    viewportState.pViewports = &viewport;
+    viewportState.scissorCount = 1;
+    viewportState.pScissors = &scissor;
+
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = settings_.cull == CullMode::Back    ? VK_CULL_MODE_BACK_BIT
+                      : settings_.cull == CullMode::Front ? VK_CULL_MODE_FRONT_BIT
+                                                          : VK_CULL_MODE_NONE;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 1;
+
+    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineDepthStencilStateCreateInfo depthStencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depthStencil.depthTestEnable = VK_TRUE;
+    depthStencil.depthWriteEnable = depthWrite;
+    depthStencil.depthCompareOp = depthCompare;
+
+    VkPipelineColorBlendAttachmentState blendAttachment{};
+    blendAttachment.colorWriteMask =
+        colorWrite ? VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+                         VK_COLOR_COMPONENT_A_BIT
+                   : 0;
+    VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blend.attachmentCount = 1;
+    blend.pAttachments = &blendAttachment;
+
+    VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachmentFormats = &colorFormat_;
+    rendering.depthAttachmentFormat = kDepthFormat;
+
+    VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    info.pNext = &rendering;
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &vertexInput;
+    info.pInputAssemblyState = &assembly;
+    info.pViewportState = &viewportState;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &multisample;
+    info.pDepthStencilState = &depthStencil;
+    info.pColorBlendState = &blend;
+    info.layout = pipelineLayout_;
+    VkPipeline pipeline;
+    check(vkCreateGraphicsPipelines(gpu_.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline),
+          "creating the graphics pipeline");
+    return pipeline;
+}
+
+void Renderer::writeTextureDescriptor(const ShaderParam& param, VkImageView view) {
+    bool combined = param.kind == ParamKind::CombinedTexture;
+    VkDescriptorImageInfo imageInfo{combined ? sampler_ : VK_NULL_HANDLE, view,
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = sets_[param.set];
+    write.dstBinding = param.binding;
+    write.descriptorCount = 1;
+    write.descriptorType = combined ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                    : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    write.pImageInfo = &imageInfo;
+    vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
+}
+
+void Renderer::setUniform(const std::string& path, const std::vector<double>& values) {
+    for (auto& bp : buffers_) {
+        for (auto& f : bp.param->fields) {
+            if (f.path != path) continue;
+            if (values.size() != f.componentCount())
+                throw GpuError("'" + path + "' is a " + f.typeName() + " and needs " +
+                               std::to_string(f.componentCount()) + " values, but " +
+                               std::to_string(values.size()) + " were given");
+            uint8_t* base = bp.buffer.mapped ? (uint8_t*)bp.buffer.mapped : bp.bytes.data();
+            size_t next = 0;
+            for (uint32_t e = 0; e < f.count; e++)
+                for (uint32_t r = 0; r < f.rows; r++)
+                    for (uint32_t c = 0; c < f.cols; c++) {
+                        // Vectors are a single row. Matrices store one row (or one
+                        // column, when column-major) every matrixStride bytes.
+                        uint32_t at = f.offset + e * f.stride;
+                        if (f.rows > 1)
+                            at += program_.columnMajor ? c * f.matrixStride + r * 4
+                                                       : r * f.matrixStride + c * 4;
+                        else
+                            at += c * 4;
+                        double v = values[next++];
+                        if (f.scalar == ScalarKind::Float) {
+                            float x = (float)v;
+                            memcpy(base + at, &x, 4);
+                        } else if (f.scalar == ScalarKind::Int) {
+                            int32_t x = (int32_t)v;
+                            memcpy(base + at, &x, 4);
+                        } else {
+                            uint32_t x = f.scalar == ScalarKind::Bool ? (v != 0) : (uint32_t)v;
+                            memcpy(base + at, &x, 4);
+                        }
+                    }
+            return;
+        }
+    }
+    throw GpuError("the shader has no uniform named '" + path + "'");
+}
+
+void Renderer::setTexture(const std::string& name, const TextureData& texture) {
+    const ShaderParam* param = program_.findParam(name);
+    if (!param || (param->kind != ParamKind::Texture && param->kind != ParamKind::CombinedTexture))
+        throw GpuError("the shader has no texture named '" + name + "'");
+    Image image = uploadTexture(gpu_, texture);
+    writeTextureDescriptor(*param, image.view);
+    auto old = textures_.find(name);
+    if (old != textures_.end()) gpu_.destroy(old->second);
+    textures_[name] = image;
+}
+
+void Renderer::setTexture(const std::string& name, const Image& image) {
+    const ShaderParam* param = program_.findParam(name);
+    if (!param || (param->kind != ParamKind::Texture && param->kind != ParamKind::CombinedTexture))
+        throw GpuError("the shader has no texture named '" + name + "'");
+    // Every texture is sampled with the one linear sampler for now.
+    VkFormatProperties properties{};
+    vkGetPhysicalDeviceFormatProperties(gpu_.physical, image.format, &properties);
+    if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+        throw GpuError("texture '" + name + "': this device cannot filter that pass output (" +
+                       (image.aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? "depth" : "its colour format") +
+                       ") linearly, which gpuspy's sampler needs");
+    writeTextureDescriptor(*param, image.view);
+    auto old = textures_.find(name);
+    if (old != textures_.end()) {
+        gpu_.destroy(old->second);
+        textures_.erase(old);
+    }
+}
+
+Frame Renderer::render() {
+    const uint32_t width = settings_.width, height = settings_.height;
+    const uint32_t layers = (uint32_t)program_.watches.size();
+    const bool watching = layers > 0;
+
+    gpu_.submit([&](VkCommandBuffer cmd) {
+        transition(cmd, color_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        transition(cmd, depth_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+        if (watching) {
+            VkClearColorValue zero{};
+            VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+            for (Image* image : {&watchValues_, &watchMeta_}) {
+                transition(cmd, *image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+                vkCmdClearColorImage(cmd, image->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+                transition(cmd, *image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+            }
+        }
+
+        VkRenderingAttachmentInfo colorAttachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        colorAttachment.imageView = color_.view;
+        colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        memcpy(colorAttachment.clearValue.color.float32, settings_.clearColor, sizeof(float) * 4);
+        VkRenderingAttachmentInfo depthAttachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        depthAttachment.imageView = depth_.view;
+        depthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        depthAttachment.clearValue.depthStencil = {1.0f, 0};
+        VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        rendering.renderArea = {{0, 0}, {width, height}};
+        rendering.layerCount = 1;
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachments = &colorAttachment;
+        rendering.pDepthAttachment = &depthAttachment;
+        vkCmdBeginRendering(cmd, &rendering);
+
+        for (uint32_t i = 0; i < vertexBuffers_.size(); i++) {
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, i, 1, &vertexBuffers_[i].buffer, &offset);
+        }
+        vkCmdBindIndexBuffer(cmd, indexBuffer_.buffer, 0, VK_INDEX_TYPE_UINT32);
+        for (uint32_t i = 0; i < sets_.size(); i++)
+            if (sets_[i])
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, i, 1,
+                                        &sets_[i], 0, nullptr);
+        if (pushConstants_)
+            for (auto& bp : buffers_)
+                if (bp.param == pushConstants_)
+                    vkCmdPushConstants(cmd, pipelineLayout_, kStages, 0, (uint32_t)bp.bytes.size(),
+                                       bp.bytes.data());
+
+        auto draw = [&](VkPipeline pipeline, VkDescriptorSet spySet) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            if (spySet)
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+                                        program_.spySet, 1, &spySet, 0, nullptr);
+            vkCmdDrawIndexed(cmd, indexCount_, 1, 0, 0, 0);
+        };
+        if (twoPass_) draw(depthPipeline_, spySetDisabled_);
+        draw(pipeline_, spySetEnabled_);
+        vkCmdEndRendering(cmd);
+
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {width, height, 1};
+        transition(cmd, color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        vkCmdCopyImageToBuffer(cmd, color_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               colorReadback_.buffer, 1, &region);
+        if (watching) {
+            region.imageSubresource.layerCount = layers;
+            transition(cmd, watchValues_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+            transition(cmd, watchMeta_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+            vkCmdCopyImageToBuffer(cmd, watchValues_.image, VK_IMAGE_LAYOUT_GENERAL,
+                                   valuesReadback_.buffer, 1, &region);
+            vkCmdCopyImageToBuffer(cmd, watchMeta_.image, VK_IMAGE_LAYOUT_GENERAL,
+                                   metaReadback_.buffer, 1, &region);
+        }
+        // Leave both targets readable as textures for the passes that follow.
+        transition(cmd, color_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        transition(cmd, depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    });
+
+    Frame frame;
+    frame.width = width;
+    frame.height = height;
+    const size_t pixels = (size_t)width * height;
+    if (settings_.colorFormat == ColorFormat::Rgba32f) {
+        const float* src = (const float*)colorReadback_.mapped;
+        frame.colorFloat.assign(src, src + pixels * 4);
+    } else {
+        const uint8_t* src = (const uint8_t*)colorReadback_.mapped;
+        frame.color.assign(src, src + pixels * 4);
+    }
+    for (uint32_t layer = 0; layer < layers; layer++) {
+        WatchResult result;
+        result.watch = program_.watches[layer];
+        const float* values = (const float*)valuesReadback_.mapped + (size_t)layer * pixels * 4;
+        const uint32_t* meta = (const uint32_t*)metaReadback_.mapped + (size_t)layer * pixels;
+        result.values.assign(values, values + pixels * 4);
+        result.covered.resize(pixels);
+        for (size_t i = 0; i < pixels; i++) {
+            result.covered[i] = meta[i] != 0;
+            if (meta[i] && result.kind == WatchKind::None) {
+                result.kind = (WatchKind)(meta[i] >> 8);
+                result.components = meta[i] & 0xff;
+            }
+        }
+        frame.watches.push_back(std::move(result));
+    }
+    return frame;
+}
+
+} // namespace gpuspy

@@ -1,0 +1,33 @@
+// Two passes: "scene" renders a cube, "outline" reads its colour and depth
+// and draws an outline. Each pass gets its own folder in the output.
+//   gpuspy run examples/passes/passes.json
+{
+  // Settings outside "passes" apply to every pass unless it overrides them.
+  "size": [512, 512],
+  "camera": { "distance": 4.5, "yaw": 35, "pitch": 25 },
+
+  "passes": [
+    {
+      "name": "scene",
+      "shader": "scene.slang",
+      "mesh": "cube",
+      "colorFormat": "rgba32f",
+      "clearColor": [0.05, 0.06, 0.09, 1],
+      "inputs": {
+        "camera.viewProj": "@viewProj",
+        "camera.model": "@model"
+      }
+    },
+    {
+      "name": "outline",
+      "shader": "outline.slang",
+      "mesh": "fullscreen",
+      "inputs": {
+        "params.resolution": "@resolution",
+        "params.threshold": 0.002,
+        "sceneColor": "scene.color",   // output of the pass above
+        "sceneDepth": "scene.depth"
+      }
+    }
+  ]
+}

@@ -1,0 +1,395 @@
+// gpuspy command line: run a shader project headlessly and capture what it watches.
+#include "capture.h"
+#include "gpu.h"
+#include "mesh.h"
+#include "project.h"
+#include "filewatch.h"
+#include "renderer.h"
+#include "session.h"
+#include "shader.h"
+#ifdef GPUSPY_HAS_VIEW
+#include "view.h"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <set>
+#include <thread>
+
+using namespace gpuspy;
+
+namespace {
+
+const char* kUsage =
+    "usage:\n"
+    "  gpuspy inspect <shader.slang | project.json>\n"
+    "      List the inputs a shader needs and the values it watches.\n"
+    "  gpuspy run <project.json> [options]\n"
+    "      Render the project and capture the watched values.\n"
+    "  gpuspy live <project.json> [options]\n"
+    "      Like run, then run again whenever the shader, a file it includes,\n"
+    "      the project file or one of its textures changes. Ctrl+C stops it.\n"
+    "  gpuspy view <project.json> [options]\n"
+    "      Open a window that plays the project, shows every pass and every\n"
+    "      watch, reads the values under the mouse and reloads on change.\n"
+    "options for run, live and view:\n"
+    "      --out <dir>      where to write captures (default: gpuspy-out)\n"
+    "      --frames <n>     number of frames to run (run and live only;\n"
+    "                       overrides the project)\n"
+    "      --device <name>  use the Vulkan device whose name contains <name>\n"
+    "      --validate       enable the Vulkan validation layer\n";
+
+bool endsWith(const std::string& s, const char* suffix) {
+    size_t n = strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+// Formats one value per component; "-" where the component had no finite value.
+template <typename T> std::string joined(const T* v, const bool* valid, uint32_t n) {
+    std::string out;
+    char text[32];
+    for (uint32_t i = 0; i < n; i++) {
+        if (valid[i]) snprintf(text, sizeof text, "%.4g", (double)v[i]);
+        else snprintf(text, sizeof text, "-");
+        out += (i ? " " : "") + std::string(text);
+    }
+    return out;
+}
+
+const char* kindLabel(ParamKind kind) {
+    switch (kind) {
+    case ParamKind::UniformBuffer: return "uniform buffer";
+    case ParamKind::PushConstants: return "push constants";
+    case ParamKind::Texture: return "Texture2D";
+    case ParamKind::Sampler: return "SamplerState";
+    case ParamKind::CombinedTexture: return "Sampler2D";
+    default: return "unsupported";
+    }
+}
+
+void printMesh(const std::string& name, const MeshData& mesh) {
+    for (auto& line : describeMesh(name, mesh)) printf("%s\n", line.c_str());
+}
+
+// Lists what a shader needs from the project file and what it watches.
+void describe(const ShaderProgram& program) {
+    printf("\nvalues (set in the project file under \"inputs\"):\n");
+    bool any = false;
+    for (auto& p : program.params) {
+        if (p.kind != ParamKind::UniformBuffer && p.kind != ParamKind::PushConstants) continue;
+        if (p.kind == ParamKind::UniformBuffer)
+            printf("  %s: %s, set %u binding %u, %u bytes\n", p.name.c_str(), kindLabel(p.kind), p.set,
+                   p.binding, p.size);
+        else
+            printf("  %s: %s, %u bytes\n", p.name.c_str(), kindLabel(p.kind), p.size);
+        for (auto& f : p.fields)
+            printf("    %-28s %-10s offset %u\n", f.path.c_str(), f.typeName().c_str(), f.offset);
+        any = true;
+    }
+    if (!any) printf("  (none)\n");
+
+    printf("\ntextures and samplers:\n");
+    any = false;
+    for (auto& p : program.params) {
+        if (p.kind == ParamKind::UniformBuffer || p.kind == ParamKind::PushConstants) continue;
+        printf("  %-30s %-12s set %u binding %u\n", p.name.c_str(),
+               p.kind == ParamKind::Unsupported ? ("unsupported: " + p.typeName).c_str() : kindLabel(p.kind),
+               p.set, p.binding);
+        any = true;
+    }
+    if (!any) printf("  (none)\n");
+
+    printf("\nvertex inputs:\n");
+    for (auto& v : program.vertexInputs) {
+        std::string stream = guessStream(v.name, v.semantic, v.semanticIndex);
+        std::string type = v.components > 1 ? "float" + std::to_string(v.components) : "float";
+        printf("  location %u  %-20s %-7s -> %s\n", v.location, v.name.c_str(), type.c_str(),
+               stream.empty() ? "(no automatic match, map it under \"vertex\")" : stream.c_str());
+    }
+    if (program.vertexInputs.empty()) printf("  (none)\n");
+
+    printf("\nwatches:\n");
+    for (auto& w : program.watches)
+        printf("  line %-5u %s%s\n", w.line, w.trigger ? "capture if: " : "", w.name.c_str());
+    if (program.watches.empty()) printf("  (none)\n");
+}
+
+int inspect(const std::string& path) {
+    Compiler compiler;
+    bool passList = false;
+    if (endsWith(path, ".json")) {
+        Project project = loadProject(path);
+        passList = project.hasPassList;
+        for (auto& pass : project.passes) {
+            CompileOptions options;
+            options.columnMajor = pass.columnMajor;
+            ShaderProgram program = compiler.compile(pass.shader, options);
+            if (!program.warnings.empty()) fprintf(stderr, "%s", program.warnings.c_str());
+            if (passList) printf("%s==== pass %s ====\n", &pass == &project.passes[0] ? "" : "\n", pass.name.c_str());
+            printf("shader  %s\n", pass.shader.c_str());
+            printMesh(pass.mesh, loadPassMesh(pass));
+            describe(program);
+        }
+    } else {
+        ShaderProgram program = compiler.compile(path, {});
+        if (!program.warnings.empty()) fprintf(stderr, "%s", program.warnings.c_str());
+        printf("shader  %s\n", path.c_str());
+        describe(program);
+    }
+
+    printf("\nbuilt-in values:");
+    for (auto& n : builtinNames()) printf(" @%s", n.c_str());
+    printf("\nbuilt-in textures: white black checker uv\n");
+    if (passList)
+        printf("from other passes: <pass>.color and <pass>.depth as textures (passes listed above "
+               "only), @<pass>.viewProj and the like as values\n");
+    return 0;
+}
+
+struct RunOptions {
+    std::string out = "gpuspy-out";
+    uint32_t frames = 0; // 0: as the project says
+};
+
+void printStats(const Frame& frame, const std::vector<WatchStats>& stats) {
+    if (!frame.watches.empty())
+        printf("  %-5s %-24s %-7s %8s  %-28s %-28s %-28s %s\n", "line", "watch", "type", "pixels", "min",
+               "max", "mean", "nan/inf");
+    for (size_t w = 0; w < frame.watches.size(); w++) {
+        auto& watch = frame.watches[w];
+        auto& s = stats[w];
+        std::string name = (watch.watch.trigger ? "if " : "") + watch.watch.name;
+        if (name.size() > 24) name = name.substr(0, 21) + "...";
+        std::string bad = std::to_string(s.nanCount) + "/" + std::to_string(s.infCount);
+        printf("  %-5u %-24s %-7s %8u  %-28s %-28s %-28s %s\n", watch.watch.line, name.c_str(),
+               typeName(watch).c_str(), s.covered, joined(s.min, s.finite, watch.components).c_str(),
+               joined(s.max, s.finite, watch.components).c_str(),
+               joined(s.mean, s.finite, watch.components).c_str(), bad.c_str());
+    }
+}
+
+// Runs the project once. `files` receives every file the result depends on,
+// as far as the run got, so that a failed run can still be retried on change.
+int run(Host& host, const std::string& projectPath, const RunOptions& options,
+        std::vector<std::string>& files) {
+    const std::string& outDir = options.out;
+    const uint32_t errorsBefore = host.gpu ? host.gpu->validationErrors : 0;
+    Reporter reporter;
+    reporter.info = [](const std::string& line) { printf("%s\n", line.c_str()); };
+    reporter.warning = [](const std::string& text) { fprintf(stderr, "%s", text.c_str()); };
+    Session session(host, projectPath, options.frames, files, reporter);
+    const Project& project = session.project;
+    const bool passList = project.hasPassList;
+    Gpu& gpu = host.device();
+
+    // A project with a pass list keeps each pass in its own folder.
+    auto passDir = [&](const std::string& base, const SessionPass& state) {
+        return passList ? (std::filesystem::path(base) / state.pass->name).string() : base;
+    };
+
+    std::filesystem::create_directories(outDir);
+    clearOutput(outDir);
+    std::ofstream timeline;
+    if (project.frames > 1 && session.anyWatch) {
+        timeline.open((std::filesystem::path(outDir) / "timeline.csv").string());
+        timeline << "frame,time,pass,line,watch,component,covered_pixels,min,max,mean,nan,inf,fired_pixels\n";
+    }
+
+    const uint32_t maxTriggerCaptures = 8;
+    uint32_t triggerFrames = 0;
+    for (uint32_t i = 0; i < project.frames; i++) {
+        const FrameTime time = session.timeOf(i);
+        const std::string firedBy = session.render(i);
+
+        for (auto& state : session.passes) {
+            if (!timeline.is_open()) break;
+            for (size_t w = 0; w < state.frame.watches.size(); w++) {
+                auto& watch = state.frame.watches[w];
+                auto& s = state.stats[w];
+                std::string name = watch.watch.name;
+                for (char& c : name)
+                    if (c == ',' || c == '"') c = ' ';
+                for (uint32_t c = 0; c < watch.components; c++) {
+                    timeline << i << ',' << time.time << ',' << state.pass->name << ',' << watch.watch.line
+                             << ',' << name << ',' << c << ',' << s.covered << ',';
+                    if (s.finite[c]) timeline << s.min[c] << ',' << s.max[c] << ',' << s.mean[c];
+                    else timeline << ",,"; // no finite values this frame
+                    timeline << ',' << s.nanCount << ',' << s.infCount << ',' << s.fired << '\n';
+                }
+            }
+        }
+
+        // A trigger in any pass captures the whole frame, every pass of it.
+        if (!firedBy.empty()) {
+            triggerFrames++;
+            if (triggerFrames <= maxTriggerCaptures) {
+                char name[64];
+                snprintf(name, sizeof name, "trigger_frame_%04u", i);
+                std::string dir = (std::filesystem::path(outDir) / name).string();
+                for (auto& state : session.passes) {
+                    state.info.reason = firedBy;
+                    writeCapture(passDir(dir, state), state.frame, state.stats, state.info);
+                }
+                printf("capture frame %u (t=%.3fs): %s -> %s\n", i, time.time, firedBy.c_str(), dir.c_str());
+            }
+        }
+
+        if (i + 1 == project.frames) {
+            printf("\nframe %u (t=%.3fs) -> %s\n", i, time.time, outDir.c_str());
+            for (auto& state : session.passes) {
+                state.info.reason = "last frame";
+                writeCapture(passDir(outDir, state), state.frame, state.stats, state.info);
+                if (passList) printf("pass %s -> %s\n", state.pass->name.c_str(), passDir(outDir, state).c_str());
+                printStats(state.frame, state.stats);
+            }
+        }
+    }
+
+    if (triggerFrames > maxTriggerCaptures)
+        printf("triggers fired on %u frames; only the first %u were captured\n", triggerFrames,
+               maxTriggerCaptures);
+    if (timeline.is_open()) printf("per-frame statistics -> %s/timeline.csv\n", outDir.c_str());
+    if (gpu.validationErrors > errorsBefore) {
+        fprintf(stderr, "%u Vulkan validation error(s)\n", gpu.validationErrors - errorsBefore);
+        return 2;
+    }
+    return 0;
+}
+
+volatile std::sig_atomic_t stopRequested = 0;
+
+// Runs the project, then again every time one of its files changes.
+int live(Host& host, const std::string& projectPath, const RunOptions& options) {
+    // Keep messages in order when the output is piped or logged to a file.
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::signal(SIGINT, [](int) { stopRequested = 1; });
+    std::signal(SIGTERM, [](int) { stopRequested = 1; });
+
+    auto canonical = [](const std::string& path) {
+        std::error_code error;
+        auto full = std::filesystem::weakly_canonical(path, error);
+        return error ? path : full.string();
+    };
+
+    FileWatcher watcher;
+    std::set<std::string> watched;
+    bool haveOutput = false;
+    while (!stopRequested) {
+        std::vector<std::string> files;
+        bool ok = false;
+        auto started = std::chrono::steady_clock::now();
+        try {
+            run(host, projectPath, options, files);
+            ok = true;
+        } catch (const CompileError& e) {
+            fprintf(stderr, "shader error:\n%s\n", e.what());
+        } catch (const std::exception& e) {
+            fprintf(stderr, "error: %s\n", e.what());
+        }
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - started).count();
+        if (ok) haveOutput = true;
+        else if (haveOutput)
+            printf("\n%s still holds the last run that worked\n", options.out.c_str());
+
+        // A failed run may not have got as far as listing every file (a shader
+        // that does not compile has no list of includes), so keep the old ones.
+        if (ok) watched.clear();
+        for (auto& file : files) watched.insert(canonical(file));
+        watcher.setFiles({watched.begin(), watched.end()});
+        printf("%s in %lld ms; watching %zu file%s for changes, Ctrl+C to stop\n",
+               ok ? "done" : "failed", (long long)ms, watcher.size(), watcher.size() == 1 ? "" : "s");
+        fflush(stdout);
+
+        std::vector<std::string> changed;
+        while (!stopRequested && changed.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            changed = watcher.poll();
+        }
+        // Editors often write a file in several steps; wait until it is quiet.
+        while (!stopRequested && !changed.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            std::vector<std::string> more = watcher.poll();
+            if (more.empty()) break;
+            for (auto& file : more)
+                if (std::find(changed.begin(), changed.end(), file) == changed.end()) changed.push_back(file);
+        }
+        if (stopRequested) break;
+
+        std::string names;
+        for (auto& file : changed)
+            names += (names.empty() ? "" : ", ") + std::filesystem::path(file).filename().string();
+        char clock[16];
+        std::time_t now = std::time(nullptr);
+        std::strftime(clock, sizeof clock, "%H:%M:%S", std::localtime(&now));
+        printf("\n---- %s  %s changed ----\n", clock, names.c_str());
+    }
+    printf("\n");
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::vector<std::string> args(argv + 1, argv + argc);
+    if (args.empty() || args[0] == "--help" || args[0] == "-h") {
+        fputs(kUsage, args.empty() ? stderr : stdout);
+        return args.empty() ? 1 : 0;
+    }
+    try {
+        if (args[0] == "inspect" && args.size() == 2) return inspect(args[1]);
+        if ((args[0] == "run" || args[0] == "live" || args[0] == "view") && args.size() >= 2) {
+            RunOptions options;
+            std::string& out = options.out;
+            uint32_t& frames = options.frames;
+            Host host;
+            GpuOptions& gpuOptions = host.gpuOptions;
+            for (size_t i = 2; i < args.size(); i++) {
+                auto value = [&]() -> std::string {
+                    if (i + 1 >= args.size()) throw std::runtime_error(args[i] + " needs a value");
+                    return args[++i];
+                };
+                if (args[i] == "--out") out = value();
+                else if (args[i] == "--frames" && args[0] != "view") {
+                    std::string text = value();
+                    if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos ||
+                        std::stoul(text) == 0)
+                        throw std::runtime_error("--frames needs a positive whole number");
+                    frames = (uint32_t)std::stoul(text);
+                } else if (args[i] == "--device") gpuOptions.deviceFilter = value();
+                else if (args[i] == "--validate") gpuOptions.validation = true;
+                else throw std::runtime_error("unknown option '" + args[i] + "'");
+            }
+            if (args[0] == "view") {
+#ifdef GPUSPY_HAS_VIEW
+                ViewOptions viewOptions;
+                viewOptions.project = args[1];
+                viewOptions.out = out;
+                return view(host, viewOptions);
+#else
+                throw std::runtime_error("this build has no preview window: GLFW was not found when it was "
+                                         "configured. Install it (libglfw3-dev on Debian and Ubuntu) or set "
+                                         "GLFW_ROOT, then run cmake again. 'gpuspy live' works without it.");
+#endif
+            }
+            if (args[0] == "live") return live(host, args[1], options);
+            std::vector<std::string> files;
+            return run(host, args[1], options, files);
+        }
+        fputs(kUsage, stderr);
+        return 1;
+    } catch (const CompileError& e) {
+        fprintf(stderr, "shader error:\n%s\n", e.what());
+        return 1;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+    }
+}

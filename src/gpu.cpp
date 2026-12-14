@@ -1,0 +1,304 @@
+#include "gpu.h"
+
+#include <cstdio>
+#include <cstring>
+
+namespace gpuspy {
+
+void check(VkResult result, const char* what) {
+    if (result != VK_SUCCESS)
+        throw GpuError(std::string(what) + " failed (VkResult " + std::to_string((int)result) + ")");
+}
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL onDebugMessage(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
+    const VkDebugUtilsMessengerCallbackDataEXT* data, void* user) {
+    Gpu* gpu = (Gpu*)user;
+    bool error = severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    if (error) gpu->validationErrors++;
+    fprintf(stderr, "[vulkan %s] %s\n", error ? "error" : "warning", data->pMessage);
+    return VK_FALSE;
+}
+
+Gpu::Gpu(const GpuOptions& options) {
+    check(volkInitialize(), "loading the Vulkan library");
+
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "gpuspy";
+    app.apiVersion = VK_API_VERSION_1_3;
+
+    std::vector<const char*> layers, extensions;
+    VkDebugUtilsMessengerCreateInfoEXT debug{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    debug.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT |
+                            VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT;
+    debug.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT;
+    debug.pfnUserCallback = onDebugMessage;
+    debug.pUserData = this;
+
+    if (options.validation) {
+        uint32_t count = 0;
+        vkEnumerateInstanceLayerProperties(&count, nullptr);
+        std::vector<VkLayerProperties> available(count);
+        vkEnumerateInstanceLayerProperties(&count, available.data());
+        for (auto& layer : available)
+            if (!strcmp(layer.layerName, "VK_LAYER_KHRONOS_validation")) validationEnabled = true;
+        if (!validationEnabled)
+            throw GpuError("validation was requested but VK_LAYER_KHRONOS_validation is not installed");
+        layers.push_back("VK_LAYER_KHRONOS_validation");
+        extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    }
+    for (auto& name : options.instanceExtensions) extensions.push_back(name.c_str());
+
+    VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    instanceInfo.pApplicationInfo = &app;
+    instanceInfo.enabledLayerCount = (uint32_t)layers.size();
+    instanceInfo.ppEnabledLayerNames = layers.data();
+    instanceInfo.enabledExtensionCount = (uint32_t)extensions.size();
+    instanceInfo.ppEnabledExtensionNames = extensions.data();
+    if (validationEnabled) instanceInfo.pNext = &debug;
+    check(vkCreateInstance(&instanceInfo, nullptr, &instance), "creating the Vulkan instance");
+    volkLoadInstance(instance);
+    if (validationEnabled)
+        check(vkCreateDebugUtilsMessengerEXT(instance, &debug, nullptr, &messenger_),
+              "creating the debug messenger");
+
+    // Pick the best device that has what we need: Vulkan 1.3 and storage image
+    // writes from fragment shaders (used by the watch images).
+    uint32_t deviceCount = 0;
+    vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr);
+    std::vector<VkPhysicalDevice> devices(deviceCount);
+    vkEnumeratePhysicalDevices(instance, &deviceCount, devices.data());
+
+    int bestScore = -1;
+    for (VkPhysicalDevice candidate : devices) {
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(candidate, &props);
+        if (props.apiVersion < VK_API_VERSION_1_3) continue;
+        if (!options.deviceFilter.empty() &&
+            std::string(props.deviceName).find(options.deviceFilter) == std::string::npos)
+            continue;
+
+        VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &f13;
+        vkGetPhysicalDeviceFeatures2(candidate, &f2);
+        if (!f13.dynamicRendering || !f13.synchronization2 || !f2.features.fragmentStoresAndAtomics)
+            continue;
+
+        uint32_t familyCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(candidate, &familyCount, nullptr);
+        std::vector<VkQueueFamilyProperties> families(familyCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(candidate, &familyCount, families.data());
+        int family = -1;
+        for (uint32_t i = 0; i < familyCount; i++) {
+            if (!(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
+            if (options.canPresent && !options.canPresent(instance, candidate, i)) continue;
+            family = (int)i;
+            break;
+        }
+        if (family < 0) continue;
+
+        if (options.canPresent) {
+            uint32_t extensionCount = 0;
+            vkEnumerateDeviceExtensionProperties(candidate, nullptr, &extensionCount, nullptr);
+            std::vector<VkExtensionProperties> available(extensionCount);
+            vkEnumerateDeviceExtensionProperties(candidate, nullptr, &extensionCount, available.data());
+            bool swapchain = false;
+            for (auto& extension : available)
+                swapchain = swapchain || !strcmp(extension.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+            if (!swapchain) continue;
+        }
+
+        int score = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? 4
+                    : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 3
+                    : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU    ? 2
+                                                                                 : 1;
+        if (score > bestScore) {
+            bestScore = score;
+            physical = candidate;
+            queueFamily = (uint32_t)family;
+            properties = props;
+        }
+    }
+    if (bestScore < 0)
+        throw GpuError(!options.deviceFilter.empty()
+                           ? "no suitable Vulkan device matches '" + options.deviceFilter + "'"
+                       : options.canPresent
+                           ? "no Vulkan 1.3 device with fragment-shader storage writes can draw to the window"
+                           : "no Vulkan 1.3 device with fragment-shader storage writes was found");
+    deviceName = properties.deviceName;
+    softwareDevice = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+
+    float priority = 1.0f;
+    VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    queueInfo.queueFamilyIndex = queueFamily;
+    queueInfo.queueCount = 1;
+    queueInfo.pQueuePriorities = &priority;
+
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    f13.dynamicRendering = VK_TRUE;
+    f13.synchronization2 = VK_TRUE;
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.features.fragmentStoresAndAtomics = VK_TRUE;
+    f2.pNext = &f13;
+
+    VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    deviceInfo.pNext = &f2;
+    deviceInfo.queueCreateInfoCount = 1;
+    deviceInfo.pQueueCreateInfos = &queueInfo;
+    const char* swapchainExtension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    if (options.canPresent) {
+        deviceInfo.enabledExtensionCount = 1;
+        deviceInfo.ppEnabledExtensionNames = &swapchainExtension;
+    }
+    check(vkCreateDevice(physical, &deviceInfo, nullptr, &device), "creating the Vulkan device");
+    volkLoadDevice(device);
+    vkGetDeviceQueue(device, queueFamily, 0, &queue);
+
+    VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    poolInfo.queueFamilyIndex = queueFamily;
+    check(vkCreateCommandPool(device, &poolInfo, nullptr, &commandPool), "creating the command pool");
+
+    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    check(vkCreateFence(device, &fenceInfo, nullptr, &fence_), "creating the fence");
+}
+
+Gpu::~Gpu() {
+    if (device) {
+        vkDeviceWaitIdle(device);
+        vkDestroyFence(device, fence_, nullptr);
+        vkDestroyCommandPool(device, commandPool, nullptr);
+        vkDestroyDevice(device, nullptr);
+    }
+    if (messenger_) vkDestroyDebugUtilsMessengerEXT(instance, messenger_, nullptr);
+    if (instance) vkDestroyInstance(instance, nullptr);
+}
+
+uint32_t Gpu::memoryType(uint32_t typeBits, VkMemoryPropertyFlags flags) {
+    VkPhysicalDeviceMemoryProperties memory;
+    vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+    for (uint32_t i = 0; i < memory.memoryTypeCount; i++)
+        if ((typeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags)
+            return i;
+    throw GpuError("no suitable memory type");
+}
+
+Buffer Gpu::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage) {
+    Buffer b;
+    b.size = size;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = size;
+    info.usage = usage;
+    check(vkCreateBuffer(device, &info, nullptr, &b.buffer), "creating a buffer");
+
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, b.buffer, &req);
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = memoryType(
+        req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    check(vkAllocateMemory(device, &alloc, nullptr, &b.memory), "allocating buffer memory");
+    check(vkBindBufferMemory(device, b.buffer, b.memory, 0), "binding buffer memory");
+    check(vkMapMemory(device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped), "mapping a buffer");
+    memset(b.mapped, 0, size);
+    return b;
+}
+
+Image Gpu::createImage(uint32_t width, uint32_t height, uint32_t layers, VkFormat format,
+                       VkImageUsageFlags usage, VkImageAspectFlags aspect, bool arrayView) {
+    Image im;
+    im.format = format;
+    im.width = width;
+    im.height = height;
+    im.layers = layers;
+    im.aspect = aspect;
+
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent = {width, height, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = layers;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = usage;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    check(vkCreateImage(device, &info, nullptr, &im.image), "creating an image");
+
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(device, im.image, &req);
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    check(vkAllocateMemory(device, &alloc, nullptr, &im.memory), "allocating image memory");
+    check(vkBindImageMemory(device, im.image, im.memory, 0), "binding image memory");
+
+    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view.image = im.image;
+    view.viewType = arrayView ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    view.format = format;
+    view.subresourceRange = {aspect, 0, 1, 0, layers};
+    check(vkCreateImageView(device, &view, nullptr, &im.view), "creating an image view");
+    return im;
+}
+
+void Gpu::destroy(Buffer& b) {
+    if (b.buffer) vkDestroyBuffer(device, b.buffer, nullptr);
+    if (b.memory) vkFreeMemory(device, b.memory, nullptr);
+    b = {};
+}
+
+void Gpu::destroy(Image& im) {
+    if (im.view) vkDestroyImageView(device, im.view, nullptr);
+    if (im.image) vkDestroyImage(device, im.image, nullptr);
+    if (im.memory) vkFreeMemory(device, im.memory, nullptr);
+    im = {};
+}
+
+VkCommandBuffer Gpu::beginCommands() {
+    VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc.commandPool = commandPool;
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    check(vkAllocateCommandBuffers(device, &alloc, &cmd), "allocating a command buffer");
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(vkBeginCommandBuffer(cmd, &begin), "beginning a command buffer");
+    return cmd;
+}
+
+void Gpu::endCommands(VkCommandBuffer cmd) {
+    check(vkEndCommandBuffer(cmd), "ending a command buffer");
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    check(vkQueueSubmit(queue, 1, &submit, fence_), "submitting commands");
+    check(vkWaitForFences(device, 1, &fence_, VK_TRUE, UINT64_MAX), "waiting for the GPU");
+    check(vkResetFences(device, 1, &fence_), "resetting the fence");
+    vkFreeCommandBuffers(device, commandPool, 1, &cmd);
+}
+
+void transition(VkCommandBuffer cmd, const Image& image, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    barrier.srcAccessMask = from == VK_IMAGE_LAYOUT_UNDEFINED
+                                ? 0
+                                : VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    barrier.oldLayout = from;
+    barrier.newLayout = to;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image.image;
+    barrier.subresourceRange = {image.aspect, 0, 1, 0, image.layers};
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &barrier;
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+} // namespace gpuspy

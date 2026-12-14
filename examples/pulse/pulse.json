@@ -1,0 +1,14 @@
+// One second of a growing ring. Frames where the shader's CAPTURE_IF fires are
+// saved to trigger_frame_NNNN/, and timeline.csv has the statistics of every
+// watch for every frame.
+{
+  "shader": "pulse.slang",
+  "size": [320, 180],
+  "mesh": "fullscreen",
+  "frames": 60,
+  "fps": 60,
+  "inputs": {
+    "frame.resolution": "@resolution",
+    "frame.time": "@time"
+  }
+}

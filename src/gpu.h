@@ -1,0 +1,92 @@
+// Headless Vulkan device plus the few resource helpers the renderer needs.
+#pragma once
+#include <volk/volk.h>
+
+#include <cstdint>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace gpuspy {
+
+struct GpuError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+void check(VkResult result, const char* what);
+
+struct Buffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr; // set for host-visible buffers
+    VkDeviceSize size = 0;
+};
+
+struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0, height = 0, layers = 1;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+};
+
+struct GpuOptions {
+    bool validation = false;  // enable the Khronos validation layer
+    std::string deviceFilter; // pick the device whose name contains this text
+
+    // For drawing into a window. `canPresent` tells whether a queue family of
+    // a device can present to it; setting it restricts the choice of device
+    // to those that can and enables VK_KHR_swapchain.
+    std::vector<std::string> instanceExtensions;
+    std::function<bool(VkInstance, VkPhysicalDevice, uint32_t queueFamily)> canPresent;
+};
+
+class Gpu {
+public:
+    explicit Gpu(const GpuOptions& options = {});
+    ~Gpu();
+    Gpu(const Gpu&) = delete;
+    Gpu& operator=(const Gpu&) = delete;
+
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t queueFamily = 0;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool commandPool = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties properties{};
+    std::string deviceName;
+    bool softwareDevice = false;
+    bool validationEnabled = false;
+    uint32_t validationErrors = 0; // messages of severity "error" seen so far
+
+    // Host-visible buffers stay mapped for their whole life.
+    Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage);
+    // `arrayView` makes the view a 2D array even when there is one layer.
+    Image createImage(uint32_t width, uint32_t height, uint32_t layers, VkFormat format,
+                      VkImageUsageFlags usage, VkImageAspectFlags aspect, bool arrayView);
+    void destroy(Buffer& buffer);
+    void destroy(Image& image);
+
+    // Records commands with `record`, submits them and waits for completion.
+    template <typename F> void submit(F&& record) {
+        VkCommandBuffer cmd = beginCommands();
+        record(cmd);
+        endCommands(cmd);
+    }
+
+private:
+    VkCommandBuffer beginCommands();
+    void endCommands(VkCommandBuffer cmd);
+    uint32_t memoryType(uint32_t typeBits, VkMemoryPropertyFlags flags);
+
+    VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
+    VkFence fence_ = VK_NULL_HANDLE;
+};
+
+// Changes an image's layout. Uses conservative stage and access masks.
+void transition(VkCommandBuffer cmd, const Image& image, VkImageLayout from, VkImageLayout to);
+
+} // namespace gpuspy

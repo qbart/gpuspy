@@ -16,6 +16,13 @@ Needs the Slang SDK (`SLANG_ROOT`), the Vulkan SDK (`VULKAN_SDK`), CMake and
 Ninja. GLFW is optional and only needed for the preview window.
 
 ```
+make
+```
+
+builds a release binary in `build-release/` and copies it to `~/bin/gpuspy`
+(`make build` skips the copy). Or run CMake yourself:
+
+```
 cmake -S . -B build -G Ninja
 cmake --build build
 ```
