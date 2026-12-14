@@ -4,13 +4,13 @@ Things known to be worth doing, not yet done.
 
 ## Performance
 
-- **Measure the preview window on a real GPU again.** The window no longer
-  copies every watch to the CPU each frame: statistics and pictures are computed
-  on the GPU (`src/inspect.cpp`, `shaders/gpuspy_inspect.slang`) and only the
-  pixel under the mouse is read back. Before that change `examples/mesh`
-  (512x512, five watches) took 9.2 ms per frame on an RTX 5090. The change was
-  developed on a software renderer, so the new number is not known yet; the
-  window shows it under "Loaded".
+- **Find out where the remaining frame time goes.** The window no longer copies
+  every watch to the CPU each frame: statistics and pictures are computed on
+  the GPU (`src/inspect.cpp`, `shaders/gpuspy_inspect.slang`) and only the pixel
+  under the mouse is read back. On an RTX 5090, `examples/mesh` (512x512, five
+  watches) went from 9.2 ms to 4.6 ms per frame, with the pictures taking under
+  0.1 ms. The 4.6 ms covers drawing the pass and its statistics and has not
+  been broken down; the next item is the first suspect.
 - **One submit per step.** Drawing a pass, its statistics, the pictures and the
   pixel under the mouse are each submitted and waited for separately. Recording
   a frame's work into one command buffer would save the waits in between.
