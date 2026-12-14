@@ -570,9 +570,40 @@ void Viewer::applyScale(float scale) {
     scale_ = std::clamp(scale, 0.25f, 8.0f);
     ImGuiStyle style;
     ImGui::StyleColorsDark(&style);
-    // The default hover colour is bright enough to hide the grey text on a row.
-    style.Colors[ImGuiCol_HeaderHovered].w = 0.42f;
-    style.Colors[ImGuiCol_HeaderActive].w = 0.55f;
+    // The accent is #982f2e. Every blue of the default dark style takes its hue,
+    // and keeps how light and how saturated it was next to the other blues, so
+    // the main blue becomes exactly the accent and the dim ones stay dim.
+    const ImVec4 accent(0x98 / 255.0f, 0x2f / 255.0f, 0x2e / 255.0f, 1.0f);
+    float accentHue, accentSaturation, accentValue;
+    ImGui::ColorConvertRGBtoHSV(accent.x, accent.y, accent.z, accentHue, accentSaturation, accentValue);
+    for (ImVec4& colour : style.Colors) {
+        float hue, saturation, value;
+        ImGui::ColorConvertRGBtoHSV(colour.x, colour.y, colour.z, hue, saturation, value);
+        if (saturation < 0.25f || hue < 0.50f || hue > 0.72f) continue; // greys and non-blues stay
+        // 0.735 and 0.98 are the saturation and value of the default blue.
+        ImGui::ColorConvertHSVtoRGB(accentHue, std::min(1.0f, saturation * accentSaturation / 0.735f),
+                                    std::min(1.0f, value * accentValue / 0.98f), colour.x, colour.y, colour.z);
+    }
+    // The default style shows its bright blue at 40% for buttons and at full
+    // strength when hovered. The accent is darker, so at 40% it would be nearly
+    // black: buttons get it almost solid and lighter shades say "hovered" and
+    // "pressed".
+    auto shade = [&](float lightness, float alpha) {
+        return ImVec4(std::min(1.0f, accent.x * lightness), std::min(1.0f, accent.y * lightness),
+                      std::min(1.0f, accent.z * lightness), alpha);
+    };
+    style.Colors[ImGuiCol_Button] = shade(1.0f, 0.90f);
+    style.Colors[ImGuiCol_ButtonHovered] = shade(1.25f, 1.0f);
+    style.Colors[ImGuiCol_ButtonActive] = shade(1.5f, 1.0f);
+    style.Colors[ImGuiCol_Header] = shade(1.0f, 0.55f); // the selected row
+    style.Colors[ImGuiCol_HeaderHovered] = shade(1.0f, 0.70f);
+    style.Colors[ImGuiCol_HeaderActive] = shade(1.0f, 0.85f);
+    style.Colors[ImGuiCol_FrameBgHovered] = shade(1.0f, 0.40f);
+    style.Colors[ImGuiCol_FrameBgActive] = shade(1.0f, 0.67f);
+    style.Colors[ImGuiCol_SliderGrab] = shade(1.25f, 1.0f);
+    style.Colors[ImGuiCol_SliderGrabActive] = shade(1.5f, 1.0f);
+    // A tick in the accent itself would not show on the accent-tinted box.
+    style.Colors[ImGuiCol_CheckMark] = ImVec4(0.96f, 0.80f, 0.79f, 1.0f);
     style.FrameRounding = style.GrabRounding = style.ChildRounding = 3;
     style.WindowBorderSize = 0;
     style.FontSizeBase = 15;
