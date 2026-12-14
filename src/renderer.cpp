@@ -125,7 +125,7 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                   VK_IMAGE_ASPECT_DEPTH_BIT, false);
         colorReadback_ = gpu_.createBuffer((VkDeviceSize)width * height * colorBytes,
-                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
         if (watching) {
             VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -134,9 +134,9 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
             watchMeta_ = gpu_.createImage(width, height, layers, kMetaFormat, usage,
                                           VK_IMAGE_ASPECT_COLOR_BIT, true);
             valuesReadback_ = gpu_.createBuffer((VkDeviceSize)width * height * layers * 16,
-                                                VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+                                                VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
             metaReadback_ = gpu_.createBuffer((VkDeviceSize)width * height * layers * 4,
-                                              VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+                                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
             spyEnabled_ = gpu_.createBuffer(sizeof(SpyParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
             spyDisabled_ = gpu_.createBuffer(sizeof(SpyParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
             SpyParams on{1, layers}, off{0, layers};

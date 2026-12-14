@@ -63,7 +63,10 @@ public:
     uint32_t validationErrors = 0; // messages of severity "error" seen so far
 
     // Host-visible buffers stay mapped for their whole life.
-    Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage);
+    // `readBack` is for buffers the CPU reads: it asks for cached memory.
+    // Host-visible memory without that flag is write-combined on some drivers
+    // (NVIDIA), where reading it back takes tens of milliseconds per megabyte.
+    Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readBack = false);
     // `arrayView` makes the view a 2D array even when there is one layer.
     Image createImage(uint32_t width, uint32_t height, uint32_t layers, VkFormat format,
                       VkImageUsageFlags usage, VkImageAspectFlags aspect, bool arrayView);

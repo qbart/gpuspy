@@ -185,7 +185,7 @@ uint32_t Gpu::memoryType(uint32_t typeBits, VkMemoryPropertyFlags flags) {
     throw GpuError("no suitable memory type");
 }
 
-Buffer Gpu::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage) {
+Buffer Gpu::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readBack) {
     Buffer b;
     b.size = size;
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -197,8 +197,22 @@ Buffer Gpu::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage) {
     vkGetBufferMemoryRequirements(device, b.buffer, &req);
     VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = memoryType(
-        req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    const VkMemoryPropertyFlags mappable =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    bool chosen = false;
+    if (readBack) {
+        // Not every device has a cached type that is also coherent; without one
+        // the plain mappable type still works, only slower.
+        VkPhysicalDeviceMemoryProperties memory;
+        vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+        const VkMemoryPropertyFlags cached = mappable | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for (uint32_t i = 0; i < memory.memoryTypeCount && !chosen; i++)
+            if ((req.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & cached) == cached) {
+                alloc.memoryTypeIndex = i;
+                chosen = true;
+            }
+    }
+    if (!chosen) alloc.memoryTypeIndex = memoryType(req.memoryTypeBits, mappable);
     check(vkAllocateMemory(device, &alloc, nullptr, &b.memory), "allocating buffer memory");
     check(vkBindBufferMemory(device, b.buffer, b.memory, 0), "binding buffer memory");
     check(vkMapMemory(device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped), "mapping a buffer");
