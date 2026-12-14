@@ -39,6 +39,11 @@ gpuspy live    <project.json>                  run again whenever a file changes
 gpuspy view    <project.json>                  preview window with hot reload
 ```
 
+In the window, the camera, the model and every number given in the project
+file can be dragged in the right panel (Ctrl+click to type), and a right-drag
+on the picture orbits the camera. Edits survive hot reloads but are not written
+to the project file; "Copy as JSON" puts them on the clipboard in its format.
+
 A project file names the shader, the mesh it is drawn on (built-in, `.obj`,
 `.gltf` or `.glb`) and where each shader input gets its value. It can also list
 several passes, where a later pass reads the colour or depth of an earlier one.

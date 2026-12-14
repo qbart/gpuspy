@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -20,6 +22,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 
 namespace gpuspy {
@@ -218,6 +221,63 @@ bool saveScale(float scale) {
     return (bool)out;
 }
 
+// What the project file says about one pass, kept so that values edited in the
+// window can be told apart from it, undone, and carried over a reload.
+struct PassOriginal {
+    Camera camera;
+    Model model;
+    std::map<std::string, std::vector<double>> constants; // by input path
+};
+
+bool same(const Camera& a, const Camera& b) {
+    return a.target[0] == b.target[0] && a.target[1] == b.target[1] && a.target[2] == b.target[2] &&
+           a.distance == b.distance && a.yaw == b.yaw && a.pitch == b.pitch && a.fov == b.fov &&
+           a.nearPlane == b.nearPlane && a.farPlane == b.farPlane;
+}
+
+bool same(const Model& a, const Model& b) {
+    return a.rotateY == b.rotateY && a.spinY == b.spinY && a.scale == b.scale && a.fit == b.fit;
+}
+
+std::vector<PassOriginal> originalsOf(const Session& session) {
+    std::vector<PassOriginal> out(session.passes.size());
+    for (size_t i = 0; i < out.size(); i++) {
+        out[i].camera = session.project.passes[i].camera;
+        out[i].model = session.project.passes[i].model;
+        for (auto& source : session.passes[i].sources)
+            if (source.builtin.empty()) out[i].constants[source.path] = source.numbers;
+    }
+    return out;
+}
+
+// Built-in values that do not depend on the camera or the model.
+bool usesCamera(const std::string& builtin) {
+    return builtin != "time" && builtin != "deltaTime" && builtin != "frame" && builtin != "resolution";
+}
+
+// A number as it would be written in a project file.
+std::string jsonNumber(double v) {
+    char text[40];
+    snprintf(text, sizeof text, "%.6g", v);
+    return text;
+}
+
+std::string jsonNumbers(const std::vector<double>& values) {
+    if (values.size() == 1) return jsonNumber(values[0]);
+    std::string out = "[";
+    for (size_t i = 0; i < values.size(); i++) out += (i ? ", " : "") + jsonNumber(values[i]);
+    return out + "]";
+}
+
+// Inputs that read as a colour get a colour picker next to their numbers.
+bool looksLikeColour(const std::string& path) {
+    std::string name = path.substr(path.find_last_of('.') + 1);
+    for (char& c : name) c = (char)std::tolower((unsigned char)c);
+    for (const char* word : {"color", "colour", "tint", "albedo", "emissive", "diffuse", "specular"})
+        if (name.find(word) != std::string::npos) return true;
+    return false;
+}
+
 std::string valueText(const WatchResult& watch, const float* v) {
     std::string out;
     char text[40];
@@ -312,6 +372,11 @@ private:
     void centre();
     void canvas(Tile& tile, ImVec2 size);
     void side();
+    void inputsPanel(size_t passIndex);
+    int cameraPassFor(size_t passIndex) const;
+    bool anyEdit() const;
+    void resetEdits();
+    void copyEdits();
     void keys();
     void drawFrame(ImDrawData* data);
 
@@ -347,6 +412,7 @@ private:
 
     // The project as it last loaded, and what the last attempt said.
     std::unique_ptr<Session> session_;
+    std::vector<PassOriginal> originals_; // one per pass, as the files had it
     std::vector<Tile> tiles_;
     std::string error_;                 // why the last load failed; empty when it worked
     std::vector<std::string> messages_; // what the last load reported
@@ -693,9 +759,35 @@ void Viewer::reload(const std::vector<std::string>& changed) {
         return;
     }
 
+    // Values edited in the window survive the reload, each for as long as the
+    // file still says what it said when the value was edited. A value changed
+    // in the file wins.
+    std::vector<PassOriginal> originals = originalsOf(*fresh);
+    bool kept = false;
+    for (size_t i = 0; session_ && i < fresh->passes.size(); i++) {
+        const Pass* before = session_->project.findPass(fresh->project.passes[i].name);
+        if (!before) continue;
+        const size_t j = (size_t)(before - session_->project.passes.data());
+        Pass& pass = fresh->project.passes[i];
+        if (same(originals_[j].camera, originals[i].camera) && !same(before->camera, pass.camera))
+            pass.camera = before->camera, kept = true;
+        if (same(originals_[j].model, originals[i].model) && !same(before->model, pass.model))
+            pass.model = before->model, kept = true;
+        for (auto& source : fresh->passes[i].sources) {
+            if (!source.builtin.empty()) continue;
+            auto was = originals_[j].constants.find(source.path);
+            if (was == originals_[j].constants.end() || was->second != source.numbers) continue;
+            for (auto& old : session_->passes[j].sources)
+                if (old.builtin.empty() && old.path == source.path && old.numbers != source.numbers &&
+                    old.numbers.size() == source.numbers.size())
+                    source.numbers = old.numbers, kept = true;
+        }
+    }
+
     destroyTiles();
     vkDeviceWaitIdle(gpu_->device);
     session_ = std::move(fresh);
+    originals_ = std::move(originals);
     messages_ = std::move(messages);
     buildTiles();
     if (session_->project.frames > 1) frame_ = std::min(frame_, session_->project.frames - 1);
@@ -703,6 +795,7 @@ void Viewer::reload(const std::vector<std::string>& changed) {
     lastFired_ = false;
     needRender_ = true;
     status_ = (changed.empty() ? "loaded in " : "reloaded " + clockText() + " in ") + std::to_string(ms) + " ms";
+    if (kept) status_ += ", values edited here kept";
     printf("%s in %lld ms; watching %zu files\n", changed.empty() ? "loaded" : "reloaded", (long long)ms,
            watcher_.size());
     fflush(stdout);
@@ -987,8 +1080,27 @@ void Viewer::tileList() {
 void Viewer::canvas(Tile& tile, ImVec2 size) {
     ImGuiIO& io = ImGui::GetIO();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
-    ImGui::InvisibleButton("canvas", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
+    ImGui::InvisibleButton("canvas", size,
+                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle |
+                               ImGuiButtonFlags_MouseButtonRight);
     const bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
+
+    // The right button turns the camera the picture was drawn with; the wheel
+    // moves it closer or further while the button is held.
+    const int cameraPass = cameraPassFor(tile.pass);
+    const bool orbiting = active && cameraPass >= 0 && ImGui::IsMouseDown(ImGuiMouseButton_Right);
+    if (orbiting) {
+        Camera& camera = session_->project.passes[cameraPass].camera;
+        if (io.MouseDelta.x != 0 || io.MouseDelta.y != 0) {
+            camera.yaw -= io.MouseDelta.x * 0.4f;
+            camera.pitch = std::clamp(camera.pitch + io.MouseDelta.y * 0.4f, -89.0f, 89.0f);
+            needRender_ = true;
+        }
+        if (io.MouseWheel != 0) {
+            camera.distance = std::clamp(camera.distance * std::pow(0.9f, io.MouseWheel), 0.01f, 1e6f);
+            needRender_ = true;
+        }
+    }
     const float width = (float)tile.picture.image.width, height = (float)tile.picture.image.height;
     const ImVec2 middle(origin.x + size.x / 2, origin.y + size.y / 2);
 
@@ -997,7 +1109,7 @@ void Viewer::canvas(Tile& tile, ImVec2 size) {
         zoom_ = fitZoom;
         centre_ = ImVec2(width / 2, height / 2);
     }
-    if (hovered && io.MouseWheel != 0) {
+    if (hovered && io.MouseWheel != 0 && !orbiting) {
         // Keep the image point under the mouse where it is.
         const ImVec2 under(centre_.x + (io.MousePos.x - middle.x) / zoom_,
                            centre_.y + (io.MousePos.y - middle.y) / zoom_);
@@ -1052,7 +1164,7 @@ void Viewer::canvas(Tile& tile, ImVec2 size) {
     if (hovering_ && zoom_ >= 6) mark(hoverX_, hoverY_, IM_COL32(255, 255, 255, 255));
     draw->PopClipRect();
 
-    if (hovering_ && !active) {
+    if (hovering_ && !active && !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
         const SessionPass& pass = session_->passes[tile.pass];
         const size_t i = (size_t)hoverY_ * pass.frame.width + hoverX_;
         std::string value;
@@ -1143,6 +1255,258 @@ void Viewer::centre() {
     }
 }
 
+// The pass whose camera and model the given pass is drawn with: its own if
+// one of its inputs is a camera value, else that of the nearest earlier pass
+// (a post-processing pass shows what an earlier camera saw). -1 if none.
+int Viewer::cameraPassFor(size_t passIndex) const {
+    for (size_t i = passIndex + 1; i-- > 0;)
+        for (auto& source : session_->passes[i].sources)
+            if (!source.builtin.empty() && usesCamera(source.builtin))
+                return (int)(source.from - session_->project.passes.data());
+    return -1;
+}
+
+bool Viewer::anyEdit() const {
+    for (size_t i = 0; i < originals_.size(); i++) {
+        const Pass& pass = session_->project.passes[i];
+        if (!same(pass.camera, originals_[i].camera) || !same(pass.model, originals_[i].model)) return true;
+        for (auto& source : session_->passes[i].sources) {
+            auto was = originals_[i].constants.find(source.path);
+            if (was != originals_[i].constants.end() && was->second != source.numbers) return true;
+        }
+    }
+    return false;
+}
+
+void Viewer::resetEdits() {
+    for (size_t i = 0; i < originals_.size(); i++) {
+        session_->project.passes[i].camera = originals_[i].camera;
+        session_->project.passes[i].model = originals_[i].model;
+        for (auto& source : session_->passes[i].sources) {
+            auto was = originals_[i].constants.find(source.path);
+            if (was != originals_[i].constants.end()) source.numbers = was->second;
+        }
+    }
+    needRender_ = true;
+    status_ = "back to the values in the project file";
+    statusIsError_ = false;
+}
+
+// Puts the edited values on the clipboard the way the project file writes
+// them, for pasting into it. Only what differs from the file is included.
+void Viewer::copyEdits() {
+    std::string out;
+    for (size_t i = 0; i < originals_.size(); i++) {
+        const Pass& pass = session_->project.passes[i];
+        std::string part;
+        if (!same(pass.camera, originals_[i].camera)) {
+            const Camera& c = pass.camera;
+            part += "\"camera\": { \"target\": " + jsonNumbers({c.target[0], c.target[1], c.target[2]}) +
+                    ", \"distance\": " + jsonNumber(c.distance) + ", \"yaw\": " + jsonNumber(c.yaw) +
+                    ", \"pitch\": " + jsonNumber(c.pitch) + ", \"fov\": " + jsonNumber(c.fov) +
+                    ", \"near\": " + jsonNumber(c.nearPlane) + ", \"far\": " + jsonNumber(c.farPlane) + " },\n";
+        }
+        if (!same(pass.model, originals_[i].model)) {
+            const Model& m = pass.model;
+            part += "\"model\": { \"rotateY\": " + jsonNumber(m.rotateY) + ", \"spinY\": " + jsonNumber(m.spinY) +
+                    ", \"scale\": " + jsonNumber(m.scale) + (m.fit ? "" : ", \"fit\": false") + " },\n";
+        }
+        std::string inputs;
+        for (auto& source : session_->passes[i].sources) {
+            auto was = originals_[i].constants.find(source.path);
+            if (was == originals_[i].constants.end() || was->second == source.numbers) continue;
+            inputs += std::string(inputs.empty() ? "" : ",\n") + "  \"" + source.path + "\": " +
+                      jsonNumbers(source.numbers);
+        }
+        if (!inputs.empty()) part += "\"inputs\": {\n" + inputs + "\n},\n";
+        if (part.empty()) continue;
+        if (session_->project.hasPassList) out += "// pass \"" + pass.name + "\"\n";
+        out += part;
+    }
+    // Each part ends in a comma so that parts can follow each other; the last
+    // one is left without, which is right at the end of an object.
+    if (out.size() >= 2 && out.compare(out.size() - 2, 2, ",\n") == 0) out.erase(out.size() - 2, 1);
+    ImGui::SetClipboardText(out.c_str());
+    status_ = "copied the edited values as JSON; paste them into the project file";
+    statusIsError_ = false;
+}
+
+// Camera, model and inputs of the pass being looked at. Numbers written in the
+// project file can be dragged (Ctrl+click to type); nothing is written back.
+void Viewer::inputsPanel(size_t passIndex) {
+    SessionPass& state = session_->passes[passIndex];
+    const ImU32 kEdited = IM_COL32(120, 200, 255, 255);
+    bool changed = false;
+
+    // One row: the name, coloured when the value differs from the file, then
+    // the widget. A right click on the name puts the file's value back.
+    auto label = [&](const char* name, bool edited) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        if (edited) ImGui::PushStyleColor(ImGuiCol_Text, kEdited);
+        ImGui::TextUnformatted(name);
+        if (edited) ImGui::PopStyleColor();
+        const bool reset = edited && ImGui::IsItemClicked(ImGuiMouseButton_Right);
+        if (edited) ImGui::SetItemTooltip("Edited here. Right-click to go back to the project file's value.");
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        return reset;
+    };
+    auto number = [&](const char* name, float& value, float original, float speed, float low, float high,
+                      const char* format) {
+        ImGui::PushID(name);
+        if (label(name, value != original)) value = original, changed = true;
+        changed |= ImGui::DragFloat("##v", &value, speed, low, high, format, ImGuiSliderFlags_AlwaysClamp);
+        ImGui::PopID();
+    };
+    auto beginRows = [](const char* id) {
+        if (!ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchProp)) return false;
+        ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch, 0.36f);
+        ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch, 0.64f);
+        return true;
+    };
+
+    if (anyEdit()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, kEdited);
+        ImGui::TextUnformatted("Edited here, not in the file:");
+        ImGui::PopStyleColor();
+        if (ImGui::SmallButton("Reset all")) resetEdits();
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Copy as JSON")) copyEdits();
+        ImGui::SetItemTooltip("The project file is not changed. This copies the edited values in its\n"
+                              "format, to paste into it.");
+    }
+
+    const int cameraPass = cameraPassFor(passIndex);
+    if (cameraPass >= 0) {
+        Pass& pass = session_->project.passes[cameraPass];
+        const PassOriginal& original = originals_[cameraPass];
+        const bool own = (size_t)cameraPass == passIndex;
+        ImGui::PushID("camera");
+        ImGui::SeparatorText(own ? "Camera" : ("Camera of " + pass.name).c_str());
+        if (beginRows("rows")) {
+            Camera& c = pass.camera;
+            number("distance", c.distance, original.camera.distance, std::max(0.005f, c.distance * 0.01f), 0.01f,
+                   1e6f, "%.3f");
+            number("yaw", c.yaw, original.camera.yaw, 0.5f, -1e6f, 1e6f, "%.1f deg");
+            number("pitch", c.pitch, original.camera.pitch, 0.5f, -89.0f, 89.0f, "%.1f deg");
+            number("fov", c.fov, original.camera.fov, 0.25f, 1.0f, 170.0f, "%.1f deg");
+            const bool moved = c.target[0] != original.camera.target[0] || c.target[1] != original.camera.target[1] ||
+                               c.target[2] != original.camera.target[2];
+            if (label("target", moved)) memcpy(c.target, original.camera.target, sizeof c.target), changed = true;
+            changed |= ImGui::DragFloat3("##target", c.target, 0.01f, 0, 0, "%.3f");
+            ImGui::EndTable();
+        }
+        ImGui::TextDisabled("Right-drag the picture to orbit;\nwheel while dragging for distance.");
+        ImGui::SeparatorText(own ? "Model" : ("Model of " + pass.name).c_str());
+        if (beginRows("model")) {
+            Model& m = pass.model;
+            number("rotateY", m.rotateY, original.model.rotateY, 0.5f, -1e6f, 1e6f, "%.1f deg");
+            number("spinY", m.spinY, original.model.spinY, 0.5f, -1e6f, 1e6f, "%.1f deg/s");
+            number("scale", m.scale, original.model.scale, std::max(0.001f, m.scale * 0.01f), 0.0001f, 1e6f, "%.3f");
+            ImGui::EndTable();
+        }
+        ImGui::PopID();
+    }
+
+    ImGui::SeparatorText("Inputs");
+    if (state.sources.empty() && state.info.textures.empty()) ImGui::TextDisabled("none");
+    const PassOriginal& original = originals_[passIndex];
+    for (auto& source : state.sources) {
+        const UniformField* field = nullptr;
+        for (auto& param : state.renderer->program().params)
+            for (auto& f : param.fields)
+                if (f.path == source.path) field = &f;
+        const bool constant = source.builtin.empty();
+        const size_t n = source.numbers.size();
+        const bool editable = constant && field && field->rows == 1 && field->count == 1 && n >= 1 && n <= 4;
+        ImGui::PushID(source.path.c_str());
+        if (editable) {
+            auto was = original.constants.find(source.path);
+            const bool edited = was != original.constants.end() && was->second != source.numbers;
+            if (edited) ImGui::PushStyleColor(ImGuiCol_Text, kEdited);
+            ImGui::TextUnformatted(source.path.c_str());
+            if (edited) ImGui::PopStyleColor();
+            if (edited && ImGui::IsItemClicked(ImGuiMouseButton_Right)) source.numbers = was->second, changed = true;
+            if (edited) ImGui::SetItemTooltip("Edited here. Right-click to go back to the project file's value.");
+            ImGui::Indent();
+            if (field->scalar == ScalarKind::Bool) {
+                for (size_t k = 0; k < n; k++) {
+                    bool on = source.numbers[k] != 0;
+                    ImGui::PushID((int)k);
+                    if (k) ImGui::SameLine();
+                    if (ImGui::Checkbox("##b", &on)) source.numbers[k] = on ? 1 : 0, changed = true;
+                    ImGui::PopID();
+                }
+            } else if (field->scalar == ScalarKind::Float) {
+                float v[4] = {0, 0, 0, 0};
+                for (size_t k = 0; k < n; k++) v[k] = (float)source.numbers[k];
+                bool moved = false;
+                if (n >= 3 && looksLikeColour(source.path)) {
+                    const ImGuiColorEditFlags flags = ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel |
+                                                      ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR |
+                                                      ImGuiColorEditFlags_AlphaBar;
+                    moved |= n == 4 ? ImGui::ColorEdit4("##colour", v, flags) : ImGui::ColorEdit3("##colour", v, flags);
+                    ImGui::SameLine();
+                }
+                float largest = 0;
+                for (size_t k = 0; k < n; k++) largest = std::max(largest, std::fabs(v[k]));
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                moved |= ImGui::DragScalarN("##v", ImGuiDataType_Float, v, (int)n, std::max(0.002f, largest * 0.005f),
+                                            nullptr, nullptr, "%.4g");
+                if (moved) {
+                    for (size_t k = 0; k < n; k++) source.numbers[k] = v[k];
+                    changed = true;
+                }
+            } else {
+                int v[4] = {0, 0, 0, 0};
+                for (size_t k = 0; k < n; k++) v[k] = (int)source.numbers[k];
+                const int zero = 0;
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                if (ImGui::DragScalarN("##v", ImGuiDataType_S32, v, (int)n, 0.1f,
+                                       field->scalar == ScalarKind::Uint ? &zero : nullptr, nullptr, "%d")) {
+                    for (size_t k = 0; k < n; k++) source.numbers[k] = v[k];
+                    changed = true;
+                }
+            }
+            ImGui::Unindent();
+        } else {
+            // Computed values and matrices are shown as they went to the shader.
+            ImGui::TextUnformatted(source.path.c_str());
+            if (!constant) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("@%s%s", source.from != state.pass ? (source.from->name + ".").c_str() : "",
+                                    source.builtin.c_str());
+            }
+            auto sent = state.info.uniforms.find(source.path);
+            if (sent != state.info.uniforms.end()) {
+                const std::vector<double>& values = sent->second;
+                ImGui::Indent();
+                const size_t perLine = values.size() == 16 ? 4 : values.size() == 9 ? 3 : values.size();
+                for (size_t at = 0; at < values.size(); at += perLine) {
+                    std::string row;
+                    char text[32];
+                    for (size_t k = at; k < std::min(values.size(), at + perLine); k++) {
+                        snprintf(text, sizeof text, values.size() > 4 ? "%8.3f" : "%.5g", values[k]);
+                        row += (k > at ? "  " : "") + std::string(text);
+                    }
+                    ImGui::TextDisabled("%s", row.c_str());
+                }
+                ImGui::Unindent();
+            }
+        }
+        ImGui::PopID();
+    }
+    for (auto& [name, source] : state.info.textures) {
+        ImGui::TextUnformatted(name.c_str());
+        ImGui::Indent();
+        ImGui::TextDisabled("%s", source.c_str());
+        ImGui::Unindent();
+    }
+    if (changed) needRender_ = true;
+}
+
 void Viewer::side() {
     Tile* tile = session_ ? selected() : nullptr;
     if (!tile) {
@@ -1229,30 +1593,7 @@ void Viewer::side() {
         }
     }
 
-    ImGui::SeparatorText("Inputs this frame");
-    if (pass.info.uniforms.empty() && pass.info.textures.empty()) ImGui::TextDisabled("none");
-    for (auto& [path, values] : pass.info.uniforms) {
-        ImGui::TextUnformatted(path.c_str());
-        ImGui::Indent();
-        // Matrices one row per line.
-        const size_t perLine = values.size() == 16 ? 4 : values.size() == 9 ? 3 : values.size();
-        for (size_t at = 0; at < values.size(); at += perLine) {
-            std::string row;
-            char text[32];
-            for (size_t k = at; k < std::min(values.size(), at + perLine); k++) {
-                snprintf(text, sizeof text, values.size() > 4 ? "%8.3f" : "%.5g", values[k]);
-                row += (k > at ? "  " : "") + std::string(text);
-            }
-            ImGui::TextDisabled("%s", row.c_str());
-        }
-        ImGui::Unindent();
-    }
-    for (auto& [name, source] : pass.info.textures) {
-        ImGui::TextUnformatted(name.c_str());
-        ImGui::Indent();
-        ImGui::TextDisabled("%s", source.c_str());
-        ImGui::Unindent();
-    }
+    inputsPanel(tile->pass);
 
     ImGui::SeparatorText("Loaded");
     ImGui::PushTextWrapPos(0);
