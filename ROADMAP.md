@@ -4,15 +4,18 @@ Things known to be worth doing, not yet done.
 
 ## Performance
 
-- **Watch readback on the CPU.** Every frame, every watch of every pass is
-  copied back from the GPU (16 bytes of values and 4 of bookkeeping per pixel
-  per watch) and its min, max, mean and NaN/Inf counts are computed on the CPU.
-  `examples/mesh` (512x512, five watches, about 27 MB per frame) takes 9.2 ms
-  per frame on an RTX 5090, nearly all of it this copy and the statistics. The
-  cost grows with resolution and with the number of watches.
-  - Compute the statistics on the GPU (a compute pass that reduces each watch
-    layer) and read back only the few numbers per watch.
-  - In the preview window, show watch pictures straight from the GPU images
-    and read pixels back only for the pixel under the mouse.
-  - Keep the full readback for `gpuspy run` and "Save capture", which write
-    every value to disk.
+- **Measure the preview window on a real GPU again.** The window no longer
+  copies every watch to the CPU each frame: statistics and pictures are computed
+  on the GPU (`src/inspect.cpp`, `shaders/gpuspy_inspect.slang`) and only the
+  pixel under the mouse is read back. Before that change `examples/mesh`
+  (512x512, five watches) took 9.2 ms per frame on an RTX 5090. The change was
+  developed on a software renderer, so the new number is not known yet; the
+  window shows it under "Loaded".
+- **One submit per step.** Drawing a pass, its statistics, the pictures and the
+  pixel under the mouse are each submitted and waited for separately. Recording
+  a frame's work into one command buffer would save the waits in between.
+- **Statistics rows.** The statistics shader writes one entry per image row and
+  watch (96 bytes) and the CPU merges them. A second reduction step on the GPU
+  would shrink that readback for tall images with many watches.
+- `gpuspy run` and `gpuspy live` still read every pixel back, because they write
+  every value to disk.

@@ -97,6 +97,12 @@ public:
     // Throws CompileError carrying the compiler diagnostics.
     ShaderProgram compile(const std::string& path, const CompileOptions& options = {});
 
+    // Compiles compute entry points of one file to SPIR-V, one module per
+    // name, in the order given. For gpuspy's own shaders: no watches, no
+    // reflection. Throws CompileError.
+    std::vector<std::vector<uint32_t>> compileCompute(const std::string& path,
+                                                      const std::vector<std::string>& entries);
+
 private:
     struct Impl;
     Impl* impl_;

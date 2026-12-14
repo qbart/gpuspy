@@ -4,6 +4,7 @@
 #pragma once
 #include "capture.h"
 #include "gpu.h"
+#include "inspect.h"
 #include "project.h"
 #include "shader.h"
 
@@ -15,18 +16,32 @@
 
 namespace gpuspy {
 
-// What stays alive from one session to the next: the compiler and the Vulkan
-// device. The device is created the first time it is needed.
+// What stays alive from one session to the next: the compiler, the Vulkan
+// device and the inspector's shaders. Each is created the first time it is
+// needed.
 struct Host {
     Compiler compiler;
     GpuOptions gpuOptions;
     std::unique_ptr<Gpu> gpu;
+    std::unique_ptr<Inspector> inspector; // after gpu, so that it goes first
 
     Gpu& device() {
         if (!gpu) gpu = std::make_unique<Gpu>(gpuOptions);
         return *gpu;
     }
+    Inspector& inspect() {
+        if (!inspector) inspector = std::make_unique<Inspector>(device(), compiler);
+        return *inspector;
+    }
 };
+
+// How much of each rendered frame a session brings to the CPU.
+//   Full:    every pixel of the colour target and of every watch, each frame.
+//            What `run` and `live` need to write captures.
+//   Summary: only the statistics, computed on the GPU; frame.watches says
+//            what each watch is but holds no pixels. For the preview window,
+//            which shows pictures made on the GPU and reads single pixels.
+enum class Readback { Full, Summary };
 
 // Receives what a session has to say while it is being set up.
 struct Reporter {
@@ -64,7 +79,7 @@ public:
     // that a failed load can still be retried when one of them changes.
     // Throws CompileError, GpuError or std::runtime_error.
     Session(Host& host, const std::string& projectPath, uint32_t frames,
-            std::vector<std::string>& files, const Reporter& reporter);
+            std::vector<std::string>& files, const Reporter& reporter, Readback readback = Readback::Full);
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
@@ -80,8 +95,15 @@ public:
     // pass name in front when the project has a pass list), or "" if none did.
     std::string render(uint32_t frame);
 
+    // Brings every pixel of the frame rendered last to the CPU and computes
+    // the statistics from them, as a Full session does each frame. For a
+    // Summary session that is asked to save a capture.
+    void readAll();
+
 private:
     Gpu* gpu_ = nullptr;
+    Inspector* inspector_ = nullptr; // set for Summary sessions
+    Readback readback_ = Readback::Full;
 };
 
 } // namespace gpuspy

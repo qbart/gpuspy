@@ -48,6 +48,15 @@ struct Frame {
     std::vector<WatchResult> watches;
 };
 
+// One pixel of a rendered frame: its colour and the value of every watch.
+struct PixelProbe {
+    bool floatColor = false;
+    uint8_t color[4] = {0, 0, 0, 0};    // RGBA8 targets: the stored bytes
+    float colorFloat[4] = {0, 0, 0, 0}; // RGBA32F targets
+    std::vector<float> values;          // 4 per watch
+    std::vector<uint8_t> covered;       // per watch: 1 where it ran at this pixel
+};
+
 class Renderer {
 public:
     Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
@@ -71,7 +80,22 @@ public:
     const Image& depthTarget() const { return depth_; }
     const ShaderProgram& program() const { return program_; }
 
+    // draw() renders the frame and leaves it on the GPU: the colour and depth
+    // targets readable as textures, the watch images in the GENERAL layout.
+    // read() copies the frame drawn last to the CPU, every pixel of every
+    // watch. render() does both.
+    void draw();
+    Frame read();
     Frame render();
+    // Copies back a single pixel of the frame drawn last.
+    PixelProbe probe(uint32_t x, uint32_t y);
+
+    // The watch images, one layer per watch; empty images when the shader
+    // watches nothing. Values are RGBA32F; meta is (kind << 8) | components,
+    // 0 where the watch did not run.
+    const Image& watchValues() const { return watchValues_; }
+    const Image& watchMeta() const { return watchMeta_; }
+    const RenderSettings& settings() const { return settings_; }
 
     // False when the shader writes depth itself. Watches then record the last
     // fragment drawn at each pixel rather than the visible one.
@@ -95,7 +119,8 @@ private:
     VkFormat colorFormat_ = VK_FORMAT_UNDEFINED;
 
     Image color_, depth_, watchValues_, watchMeta_;
-    Buffer colorReadback_, valuesReadback_, metaReadback_;
+    Buffer colorReadback_, valuesReadback_, metaReadback_; // made by the first read()
+    Buffer probeReadback_;                                 // made by the first probe()
     Buffer spyEnabled_, spyDisabled_;
 
     std::vector<VkDescriptorSetLayout> setLayouts_;

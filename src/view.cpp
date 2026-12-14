@@ -141,8 +141,7 @@ private:
 
 // An 8-bit RGBA image the interface can draw, filled from CPU memory.
 struct Picture {
-    Image image;
-    Buffer staging; // the pixels to upload next
+    Image image; // written on the GPU by the inspector
     VkDescriptorSet set = VK_NULL_HANDLE;
 
     ImTextureRef ref() const { return ImTextureRef((ImTextureID)set); }
@@ -371,6 +370,7 @@ private:
     void tileRow(size_t index);
     void centre();
     void canvas(Tile& tile, ImVec2 size);
+    const PixelProbe& probeAt(size_t passIndex, int x, int y);
     void side();
     void inputsPanel(size_t passIndex);
     int cameraPassFor(size_t passIndex) const;
@@ -430,7 +430,14 @@ private:
     bool needRender_ = false;
     bool lastFired_ = false;
     double nextFrameAt_ = 0;
-    double renderMs_ = 0;
+    double renderMs_ = 0;  // drawing the passes and their statistics
+    double pictureMs_ = 0; // making the pictures that were due
+    // The pixel read back last, and what it was read from.
+    PixelProbe probe_;
+    size_t probePass_ = 0;
+    int probeX_ = -1, probeY_ = -1;
+    uint64_t probeSerial_ = 0;
+    uint64_t renderSerial_ = 1; // goes up whenever the pictures on the GPU change
     std::vector<std::pair<uint32_t, std::string>> triggers_; // frames a CAPTURE_IF fired on
 
     // What is being looked at.
@@ -658,6 +665,7 @@ void Viewer::destroy() {
     if (surface_) vkDestroySurfaceKHR(gpu_->instance, surface_, nullptr);
     surface_ = VK_NULL_HANDLE;
     // The device has to go before the window system it presents to.
+    host_.inspector.reset();
     host_.gpu.reset();
     gpu_ = nullptr;
     if (window_) glfwDestroyWindow(window_);
@@ -667,10 +675,8 @@ void Viewer::destroy() {
 
 Picture Viewer::makePicture(uint32_t width, uint32_t height) {
     Picture picture;
-    picture.image = gpu_->createImage(width, height, 1, VK_FORMAT_R8G8B8A8_UNORM,
-                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    picture.image = gpu_->createImage(width, height, 1, VK_FORMAT_R8G8B8A8_UNORM, Inspector::pictureUsage(),
                                       VK_IMAGE_ASPECT_COLOR_BIT, false);
-    picture.staging = gpu_->createBuffer((VkDeviceSize)width * height * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     // Give it a defined layout and content before the first draw.
     gpu_->submit([&](VkCommandBuffer cmd) {
         transition(cmd, picture.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -687,7 +693,6 @@ Picture Viewer::makePicture(uint32_t width, uint32_t height) {
 void Viewer::destroyPicture(Picture& picture) {
     if (picture.set) ImGui_ImplVulkan_RemoveTexture(picture.set);
     gpu_->destroy(picture.image);
-    gpu_->destroy(picture.staging);
     picture.set = VK_NULL_HANDLE;
 }
 
@@ -765,7 +770,7 @@ void Viewer::reload(const std::vector<std::string>& changed) {
     std::unique_ptr<Session> fresh;
     std::string error;
     try {
-        fresh = std::make_unique<Session>(host_, options_.project, 0, files, reporter);
+        fresh = std::make_unique<Session>(host_, options_.project, 0, files, reporter, Readback::Summary);
     } catch (const CompileError& e) {
         error = std::string("shader error:\n") + e.what();
     } catch (const std::exception& e) {
@@ -818,6 +823,7 @@ void Viewer::reload(const std::vector<std::string>& changed) {
     destroyTiles();
     vkDeviceWaitIdle(gpu_->device);
     session_ = std::move(fresh);
+    renderSerial_++;
     originals_ = std::move(originals);
     messages_ = std::move(messages);
     buildTiles();
@@ -845,6 +851,7 @@ void Viewer::renderFrame() {
         return;
     }
     renderMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    renderSerial_++;
     for (auto& tile : tiles_) tile.stale = true;
 
     if (!firedBy.empty()) {
@@ -866,15 +873,16 @@ void Viewer::renderFrame() {
 // frame; the small ones in the list follow a few times a second while playing.
 void Viewer::refreshPictures(double now) {
     const Tile* current = selected();
-    std::vector<Tile*> upload;
+    std::vector<Inspector::Preview> jobs;
     for (auto& tile : tiles_) {
         if (!tile.stale) continue;
         if (playing_ && &tile != current && now - tile.refreshed < 0.25) continue;
         const SessionPass& pass = session_->passes[tile.pass];
-        uint8_t* pixels = (uint8_t*)tile.picture.staging.mapped;
-        if (tile.watch < 0) {
-            colorPixels(pass.frame, pixels);
-        } else {
+        Inspector::Preview job;
+        job.renderer = pass.renderer.get();
+        job.layer = tile.watch;
+        job.picture = &tile.picture.image;
+        if (tile.watch >= 0) {
             const WatchResult& watch = pass.frame.watches[tile.watch];
             const WatchStats& stats = pass.stats[tile.watch];
             auto choice = ranges_.find(tile.key);
@@ -897,25 +905,19 @@ void Viewer::refreshPictures(double now) {
             // A range without width would divide by zero.
             if (!(tile.range[1] > tile.range[0]))
                 tile.range[1] = tile.range[0] + std::max(1e-6f, std::fabs(tile.range[0]) * 1e-6f);
-            previewPixels(watch, tile.range, pixels);
+            job.range[0] = tile.range[0];
+            job.range[1] = tile.range[1];
         }
         tile.stale = false;
         tile.refreshed = now;
-        upload.push_back(&tile);
+        jobs.push_back(job);
     }
-    if (upload.empty()) return;
-    gpu_->submit([&](VkCommandBuffer cmd) {
-        for (Tile* tile : upload) {
-            const Image& image = tile->picture.image;
-            transition(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            VkBufferImageCopy copy{};
-            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            copy.imageExtent = {image.width, image.height, 1};
-            vkCmdCopyBufferToImage(cmd, tile->picture.staging.buffer, image.image,
-                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-            transition(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        }
-    });
+    if (jobs.empty()) return;
+    // The pictures are made on the GPU from the images the passes drew into;
+    // no pixel comes to the CPU for them.
+    auto started = std::chrono::steady_clock::now();
+    host_.inspect().preview(jobs);
+    pictureMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 }
 
 // Writes the frame on screen the way `run` writes a capture.
@@ -925,6 +927,8 @@ void Viewer::saveCapture() {
     snprintf(name, sizeof name, "saved_frame_%04u", frame_);
     std::filesystem::path dir = std::filesystem::path(options_.out) / name;
     try {
+        // The window keeps the frame on the GPU; a capture needs every pixel.
+        session_->readAll();
         for (auto& pass : session_->passes) {
             pass.info.reason = "saved from the preview window";
             writeCapture(session_->project.hasPassList ? (dir / pass.pass->name).string() : dir.string(),
@@ -1108,6 +1112,20 @@ void Viewer::tileList() {
     }
 }
 
+// Colour and watch values at one pixel of a pass, read back from the GPU. The
+// last answer is kept, so asking again for the same pixel of the same frame
+// costs nothing.
+const PixelProbe& Viewer::probeAt(size_t passIndex, int x, int y) {
+    if (probeSerial_ != renderSerial_ || probePass_ != passIndex || probeX_ != x || probeY_ != y) {
+        probe_ = session_->passes[passIndex].renderer->probe((uint32_t)std::max(x, 0), (uint32_t)std::max(y, 0));
+        probeSerial_ = renderSerial_;
+        probePass_ = passIndex;
+        probeX_ = x;
+        probeY_ = y;
+    }
+    return probe_;
+}
+
 void Viewer::canvas(Tile& tile, ImVec2 size) {
     ImGuiIO& io = ImGui::GetIO();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -1197,11 +1215,12 @@ void Viewer::canvas(Tile& tile, ImVec2 size) {
 
     if (hovering_ && !active && !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
         const SessionPass& pass = session_->passes[tile.pass];
-        const size_t i = (size_t)hoverY_ * pass.frame.width + hoverX_;
         std::string value;
         if (tile.watch >= 0 && (size_t)tile.watch < pass.frame.watches.size()) {
             const WatchResult& watch = pass.frame.watches[tile.watch];
-            value = watch.covered[i] ? valueText(watch, &watch.values[i * 4]) : "did not run here";
+            const PixelProbe& probe = probeAt(tile.pass, hoverX_, hoverY_);
+            value = probe.covered[tile.watch] ? valueText(watch, &probe.values[(size_t)tile.watch * 4])
+                                              : "did not run here";
         }
         if (value.empty()) ImGui::SetTooltip("%d, %d", hoverX_, hoverY_);
         else ImGui::SetTooltip("%d, %d\n%s", hoverX_, hoverY_, value.c_str());
@@ -1558,7 +1577,7 @@ void Viewer::side() {
         // The pinned pixel is shown unless the mouse is over another one.
         const bool live = hovering_;
         const int x = live ? hoverX_ : pinX_, y = live ? hoverY_ : pinY_;
-        const size_t i = (size_t)y * frame.width + x;
+        const PixelProbe& probe = probeAt(tile->pass, x, y);
         ImGui::Text("x %d   y %d", x, y);
         if (pinned_) {
             ImGui::SameLine();
@@ -1573,22 +1592,23 @@ void Viewer::side() {
             ImGui::TableNextColumn();
             ImGui::TextUnformatted("color");
             ImGui::TableNextColumn();
-            if (!frame.colorFloat.empty()) {
-                ImGui::TextUnformatted(join(&frame.colorFloat[i * 4], 4, "%.4g").c_str());
-            } else if (!frame.color.empty()) {
-                const uint8_t* c = &frame.color[i * 4];
+            if (probe.floatColor) {
+                ImGui::TextUnformatted(join(probe.colorFloat, 4, "%.4g").c_str());
+            } else {
+                const uint8_t* c = probe.color;
                 ImGui::Text("%u  %u  %u  %u", c[0], c[1], c[2], c[3]);
             }
-            for (auto& watch : frame.watches) {
+            for (size_t w = 0; w < frame.watches.size(); w++) {
+                const WatchResult& watch = frame.watches[w];
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(((watch.watch.trigger ? "if " : "") + watch.watch.name).c_str());
                 ImGui::TableNextColumn();
-                if (watch.kind == WatchKind::None || !watch.covered[i]) {
+                if (watch.kind == WatchKind::None || !probe.covered[w]) {
                     ImGui::TextDisabled("did not run here");
                     continue;
                 }
-                const float* v = &watch.values[i * 4];
+                const float* v = &probe.values[w * 4];
                 bool bad = false;
                 for (uint32_t c = 0; c < watch.components; c++) bad = bad || !std::isfinite(v[c]);
                 const bool fired = watch.watch.trigger && v[0] != 0;
@@ -1629,7 +1649,7 @@ void Viewer::side() {
     ImGui::SeparatorText("Loaded");
     ImGui::PushTextWrapPos(0);
     for (auto& line : messages_) ImGui::TextDisabled("%s", line.c_str());
-    ImGui::TextDisabled("render  %.1f ms per frame", renderMs_);
+    ImGui::TextDisabled("render  %.1f ms per frame, pictures %.1f ms", renderMs_, pictureMs_);
     ImGui::TextDisabled("watching %zu files for changes", watcher_.size());
     ImGui::PopTextWrapPos();
 }

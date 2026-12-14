@@ -283,6 +283,55 @@ ShaderProgram Compiler::compile(const std::string& path, const CompileOptions& o
     }
 }
 
+std::vector<std::vector<uint32_t>> Compiler::compileCompute(const std::string& path,
+                                                            const std::vector<std::string>& entries) {
+    std::ifstream file(path);
+    if (!file) throw CompileError("cannot open shader '" + path + "'");
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    const std::string source = buffer.str();
+
+    slang::TargetDesc target;
+    target.format = SLANG_SPIRV;
+    target.profile = impl_->global->findProfile("spirv_1_5");
+    slang::SessionDesc desc;
+    desc.targets = &target;
+    desc.targetCount = 1;
+    ComPtr<slang::ISession> session;
+    if (SLANG_FAILED(impl_->global->createSession(desc, session.writeRef())))
+        throw CompileError("could not create a Slang session");
+
+    ComPtr<slang::IBlob> diag;
+    std::string moduleName = std::filesystem::path(path).stem().string();
+    slang::IModule* module =
+        session->loadModuleFromSourceString(moduleName.c_str(), path.c_str(), source.c_str(), diag.writeRef());
+    if (!module) throw CompileError(path + ":\n" + blobText(diag));
+
+    std::vector<std::vector<uint32_t>> out;
+    for (auto& name : entries) {
+        auto fail = [&](slang::IBlob* blob) {
+            return CompileError(path + ": " + name + ":\n" + blobText(blob));
+        };
+        ComPtr<slang::IEntryPoint> entry;
+        if (SLANG_FAILED(module->findEntryPointByName(name.c_str(), entry.writeRef())) || !entry)
+            throw CompileError(path + ": no entry point named " + name);
+        slang::IComponentType* parts[2] = {module, entry.get()};
+        ComPtr<slang::IComponentType> composed, linked;
+        diag = nullptr;
+        if (SLANG_FAILED(session->createCompositeComponentType(parts, 2, composed.writeRef(), diag.writeRef())))
+            throw fail(diag);
+        diag = nullptr;
+        if (SLANG_FAILED(composed->link(linked.writeRef(), diag.writeRef()))) throw fail(diag);
+        ComPtr<slang::IBlob> code;
+        diag = nullptr;
+        if (SLANG_FAILED(linked->getEntryPointCode(0, 0, code.writeRef(), diag.writeRef())) || !code)
+            throw fail(diag);
+        const uint32_t* words = (const uint32_t*)code->getBufferPointer();
+        out.emplace_back(words, words + code->getBufferSize() / 4);
+    }
+    return out;
+}
+
 static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::string& path,
                                     const CompileOptions& options) {
     std::ifstream file(path);

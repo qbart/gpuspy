@@ -114,9 +114,9 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         colorFormat_ = settings_.colorFormat == ColorFormat::Rgba8       ? VK_FORMAT_R8G8B8A8_UNORM
                        : settings_.colorFormat == ColorFormat::Rgba8Srgb ? VK_FORMAT_R8G8B8A8_SRGB
                                                                          : VK_FORMAT_R32G32B32A32_SFLOAT;
-        const uint32_t colorBytes = settings_.colorFormat == ColorFormat::Rgba32f ? 16 : 4;
 
-        // Render targets and the buffers they are read back into.
+        // Render targets. The buffers they are read back into are made by
+        // the first read().
         color_ = gpu_.createImage(width, height, 1, colorFormat_,
                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                       VK_IMAGE_USAGE_SAMPLED_BIT, // later passes can read it
@@ -124,8 +124,6 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         depth_ = gpu_.createImage(width, height, 1, kDepthFormat,
                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                   VK_IMAGE_ASPECT_DEPTH_BIT, false);
-        colorReadback_ = gpu_.createBuffer((VkDeviceSize)width * height * colorBytes,
-                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
         if (watching) {
             VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -133,10 +131,6 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                                             VK_IMAGE_ASPECT_COLOR_BIT, true);
             watchMeta_ = gpu_.createImage(width, height, layers, kMetaFormat, usage,
                                           VK_IMAGE_ASPECT_COLOR_BIT, true);
-            valuesReadback_ = gpu_.createBuffer((VkDeviceSize)width * height * layers * 16,
-                                                VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
-            metaReadback_ = gpu_.createBuffer((VkDeviceSize)width * height * layers * 4,
-                                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
             spyEnabled_ = gpu_.createBuffer(sizeof(SpyParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
             spyDisabled_ = gpu_.createBuffer(sizeof(SpyParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
             SpyParams on{1, layers}, off{0, layers};
@@ -376,8 +370,8 @@ void Renderer::destroyAll() {
     gpu_.destroy(whiteTexture_);
     for (auto& bp : buffers_) gpu_.destroy(bp.buffer);
     for (auto& b : vertexBuffers_) gpu_.destroy(b);
-    for (Buffer* b : {&indexBuffer_, &colorReadback_, &valuesReadback_, &metaReadback_, &spyEnabled_,
-                      &spyDisabled_})
+    for (Buffer* b : {&indexBuffer_, &colorReadback_, &valuesReadback_, &metaReadback_, &probeReadback_,
+                      &spyEnabled_, &spyDisabled_})
         gpu_.destroy(*b);
     for (Image* im : {&color_, &depth_, &watchValues_, &watchMeta_}) gpu_.destroy(*im);
     pipeline_ = depthPipeline_ = VK_NULL_HANDLE;
@@ -551,6 +545,11 @@ void Renderer::setTexture(const std::string& name, const Image& image) {
 }
 
 Frame Renderer::render() {
+    draw();
+    return read();
+}
+
+void Renderer::draw() {
     const uint32_t width = settings_.width, height = settings_.height;
     const uint32_t layers = (uint32_t)program_.watches.size();
     const bool watching = layers > 0;
@@ -614,27 +613,52 @@ Frame Renderer::render() {
         draw(pipeline_, spySetEnabled_);
         vkCmdEndRendering(cmd);
 
+        // Leave both targets readable as textures for the passes that follow,
+        // and the watch images settled for whoever reads them next.
+        if (watching) {
+            transition(cmd, watchValues_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+            transition(cmd, watchMeta_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        }
+        transition(cmd, color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        transition(cmd, depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    });
+}
+
+Frame Renderer::read() {
+    const uint32_t width = settings_.width, height = settings_.height;
+    const uint32_t layers = (uint32_t)program_.watches.size();
+    const bool watching = layers > 0;
+    const uint32_t colorBytes = settings_.colorFormat == ColorFormat::Rgba32f ? 16 : 4;
+
+    if (!colorReadback_.buffer)
+        colorReadback_ = gpu_.createBuffer((VkDeviceSize)width * height * colorBytes,
+                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    if (watching && !valuesReadback_.buffer) {
+        valuesReadback_ = gpu_.createBuffer((VkDeviceSize)width * height * layers * 16,
+                                            VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        metaReadback_ = gpu_.createBuffer((VkDeviceSize)width * height * layers * 4,
+                                          VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    }
+
+    gpu_.submit([&](VkCommandBuffer cmd) {
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {width, height, 1};
-        transition(cmd, color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        transition(cmd, color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vkCmdCopyImageToBuffer(cmd, color_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                colorReadback_.buffer, 1, &region);
+        transition(cmd, color_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         if (watching) {
             region.imageSubresource.layerCount = layers;
-            transition(cmd, watchValues_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-            transition(cmd, watchMeta_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
             vkCmdCopyImageToBuffer(cmd, watchValues_.image, VK_IMAGE_LAYOUT_GENERAL,
                                    valuesReadback_.buffer, 1, &region);
             vkCmdCopyImageToBuffer(cmd, watchMeta_.image, VK_IMAGE_LAYOUT_GENERAL,
                                    metaReadback_.buffer, 1, &region);
         }
-        // Leave both targets readable as textures for the passes that follow.
-        transition(cmd, color_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        transition(cmd, depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     });
 
     Frame frame;
@@ -665,6 +689,58 @@ Frame Renderer::render() {
         frame.watches.push_back(std::move(result));
     }
     return frame;
+}
+
+PixelProbe Renderer::probe(uint32_t x, uint32_t y) {
+    const uint32_t layers = (uint32_t)program_.watches.size();
+    PixelProbe out;
+    out.floatColor = settings_.colorFormat == ColorFormat::Rgba32f;
+    out.values.assign((size_t)layers * 4, 0.0f);
+    out.covered.assign(layers, 0);
+    if (x >= settings_.width || y >= settings_.height) return out;
+
+    // One pixel of the colour target, then one of every layer of both watch
+    // images, each at its own place in a small buffer.
+    const VkDeviceSize valuesAt = 16, metaAt = valuesAt + (VkDeviceSize)layers * 16;
+    const VkDeviceSize size = metaAt + (VkDeviceSize)layers * 4;
+    if (probeReadback_.size < size) {
+        gpu_.destroy(probeReadback_);
+        probeReadback_ = gpu_.createBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    }
+    gpu_.submit([&](VkCommandBuffer cmd) {
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageOffset = {(int32_t)x, (int32_t)y, 0};
+        region.imageExtent = {1, 1, 1};
+        transition(cmd, color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        vkCmdCopyImageToBuffer(cmd, color_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               probeReadback_.buffer, 1, &region);
+        transition(cmd, color_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (layers) {
+            region.imageSubresource.layerCount = layers;
+            region.bufferOffset = valuesAt;
+            vkCmdCopyImageToBuffer(cmd, watchValues_.image, VK_IMAGE_LAYOUT_GENERAL,
+                                   probeReadback_.buffer, 1, &region);
+            region.bufferOffset = metaAt;
+            vkCmdCopyImageToBuffer(cmd, watchMeta_.image, VK_IMAGE_LAYOUT_GENERAL,
+                                   probeReadback_.buffer, 1, &region);
+        }
+    });
+
+    const uint8_t* bytes = (const uint8_t*)probeReadback_.mapped;
+    if (out.floatColor) memcpy(out.colorFloat, bytes, 16);
+    else memcpy(out.color, bytes, 4);
+    if (layers) {
+        memcpy(out.values.data(), bytes + valuesAt, (size_t)layers * 16);
+        for (uint32_t layer = 0; layer < layers; layer++) {
+            uint32_t meta;
+            memcpy(&meta, bytes + metaAt + (size_t)layer * 4, 4);
+            out.covered[layer] = meta != 0;
+        }
+    }
+    return out;
 }
 
 } // namespace gpuspy

@@ -16,7 +16,7 @@ std::vector<std::string> describeMesh(const std::string& name, const MeshData& m
 }
 
 Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
-                 std::vector<std::string>& files, const Reporter& reporter) {
+                 std::vector<std::string>& files, const Reporter& reporter, Readback readback) {
     auto say = [&](const char* format, ...) {
         char text[1024];
         va_list args;
@@ -153,6 +153,8 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
     }
 
     for (auto& program : programs) anyWatch = anyWatch || !program.watches.empty();
+    readback_ = readback;
+    if (readback_ == Readback::Summary) inspector_ = &host.inspect();
 }
 
 FrameTime Session::timeOf(uint32_t frame) const {
@@ -178,16 +180,32 @@ std::string Session::render(uint32_t frame) {
             state.info.uniforms[source.path] = values;
         }
 
-        state.frame = state.renderer->render();
         state.stats.clear();
-        for (auto& watch : state.frame.watches) {
-            state.stats.push_back(computeStats(watch));
-            if (watch.watch.trigger && state.stats.back().fired && firedBy.empty())
-                firedBy = (project.hasPassList ? state.pass->name + ": " : "") + "CAPTURE_IF(" +
-                          watch.watch.name + ")";
+        if (readback_ == Readback::Full) {
+            state.frame = state.renderer->render();
+            for (auto& watch : state.frame.watches) state.stats.push_back(computeStats(watch));
+        } else {
+            state.renderer->draw();
+            state.frame = {};
+            state.frame.width = state.pass->render.width;
+            state.frame.height = state.pass->render.height;
+            state.stats = inspector_->stats(*state.renderer, state.frame.watches);
+        }
+        for (size_t i = 0; i < state.frame.watches.size(); i++) {
+            const Watch& watch = state.frame.watches[i].watch;
+            if (watch.trigger && state.stats[i].fired && firedBy.empty())
+                firedBy = (project.hasPassList ? state.pass->name + ": " : "") + "CAPTURE_IF(" + watch.name + ")";
         }
     }
     return firedBy;
+}
+
+void Session::readAll() {
+    for (auto& state : passes) {
+        state.frame = state.renderer->read();
+        state.stats.clear();
+        for (auto& watch : state.frame.watches) state.stats.push_back(computeStats(watch));
+    }
 }
 
 } // namespace gpuspy
