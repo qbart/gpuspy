@@ -17,7 +17,9 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <set>
 
 namespace gpuspy {
@@ -177,6 +179,45 @@ std::string join(const float* v, uint32_t n, const char* format, const bool* val
 // A monitor scale that can be used: some window systems report 0 or nonsense.
 float saneScale(float scale) { return scale >= 0.5f && scale <= 4.0f ? scale : 1.0f; }
 
+// Where the interface scale chosen with Ctrl + and Ctrl - is kept between
+// runs: $XDG_CONFIG_HOME/gpuspy/interface-scale, or under ~/.config.
+std::filesystem::path scaleFile() {
+    const char* config = getenv("XDG_CONFIG_HOME");
+    const char* home = getenv("HOME");
+    std::filesystem::path base;
+    if (config && *config) base = config;
+    else if (home && *home) base = std::filesystem::path(home) / ".config";
+    else return {};
+    return base / "gpuspy" / "interface-scale";
+}
+
+// The saved scale, or 0 when there is none.
+float savedScale() {
+    const std::filesystem::path file = scaleFile();
+    if (file.empty()) return 0;
+    std::ifstream in(file);
+    float scale = 0;
+    if (!(in >> scale) || !(scale >= 0.25f && scale <= 8.0f)) return 0;
+    return scale;
+}
+
+// Saves the scale; 0 removes the file. False when it could not be written,
+// which costs nothing but the memory of the setting.
+bool saveScale(float scale) {
+    const std::filesystem::path file = scaleFile();
+    if (file.empty()) return false;
+    std::error_code failed;
+    if (scale <= 0) {
+        std::filesystem::remove(file, failed);
+        return true;
+    }
+    std::filesystem::create_directories(file.parent_path(), failed);
+    std::ofstream out(file);
+    out << scale << "\n";
+    out.close();
+    return (bool)out;
+}
+
 std::string valueText(const WatchResult& watch, const float* v) {
     std::string out;
     char text[40];
@@ -294,8 +335,12 @@ private:
     bool imguiContext_ = false, imguiGlfw_ = false, imguiVulkan_ = false;
     // Size of the interface. monitorScale_ is what the window system reports;
     // scale_ is what is in use, which the user can override.
-    float monitorScale_ = 1;
+    float reportedScale_ = 1; // from the window system (Xft.dpi on X11)
+    float densityScale_ = 1;  // guessed from the screen's pixel density; used when it reports 1
+    int screenDpi_ = 0;
+    float monitorScale_ = 1;  // the one of the two above that applies
     float fitScale_ = 8; // largest scale at which the layout fits the first window
+    bool scaleSaved_ = false; // scale_ came from the settings file
     float scale_ = 1;
     bool scaleFromMonitor_ = true;
     float wantedScale_ = 0; // set by a key; applied between frames
@@ -349,7 +394,23 @@ void Viewer::create() {
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     std::string title = "gpuspy - " + std::filesystem::path(options_.project).filename().string();
     GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-    monitorScale_ = saneScale(ImGui_ImplGlfw_GetContentScaleForMonitor(monitor));
+    reportedScale_ = saneScale(ImGui_ImplGlfw_GetContentScaleForMonitor(monitor));
+    // Not every desktop passes its scale on (X11 programs under some Wayland
+    // compositors get 1 on a 4K screen), and at 1 the text is then a couple of
+    // millimetres tall. So when nothing is reported, go by the pixel density.
+    if (monitor) {
+        int millimetres = 0, unused = 0;
+        glfwGetMonitorPhysicalSize(monitor, &millimetres, &unused);
+        const GLFWvidmode* mode = glfwGetVideoMode(monitor);
+        if (mode && millimetres >= 100) {
+            const float dpi = mode->width * 25.4f / millimetres;
+            if (dpi >= 150 && dpi <= 500) {
+                screenDpi_ = (int)std::lround(dpi);
+                densityScale_ = std::min(2.5f, std::round(dpi / 96 * 4) / 4);
+            }
+        }
+    }
+    monitorScale_ = reportedScale_ != 1 ? reportedScale_ : densityScale_;
     // The window follows the monitor's scale but never exceeds the screen: a
     // desktop that reports a larger scale than it shows would otherwise get a
     // window whose toolbar and panels are off screen.
@@ -393,8 +454,10 @@ void Viewer::create() {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr; // the layout is fixed; leave no settings file behind
     io.Fonts->AddFontDefaultVector();
-    scaleFromMonitor_ = options_.scale <= 0;
-    applyScale(scaleFromMonitor_ ? automaticScale() : options_.scale);
+    const float saved = options_.scale <= 0 ? savedScale() : 0;
+    scaleFromMonitor_ = options_.scale <= 0 && saved <= 0;
+    scaleSaved_ = saved > 0;
+    applyScale(options_.scale > 0 ? options_.scale : saved > 0 ? saved : automaticScale());
 
     ImGui_ImplGlfw_InitForVulkan(window_, true);
     imguiGlfw_ = true;
@@ -426,10 +489,13 @@ void Viewer::create() {
         printf(" (%d x %d pixels)", framebufferWidth, framebufferHeight);
     if (areaWidth > 0) printf(" on a %d x %d screen", areaWidth, areaHeight);
     printf(", interface scale %.3g", scale_);
-    if (!scaleFromMonitor_) printf(" (from --scale; the monitor reports %.3g)\n", monitorScale_);
-    else if (scale_ < monitorScale_) printf(" (the monitor reports %.3g; reduced to fit the screen)\n", monitorScale_);
-    else printf(" (from the monitor)\n");
-    printf("        --scale <n> sets the scale; Ctrl + and Ctrl - change it, Ctrl 0 resets it\n");
+    if (scaleSaved_) printf(" (saved from last time; the desktop reports %.3g)\n", reportedScale_);
+    else if (!scaleFromMonitor_) printf(" (from --scale; the desktop reports %.3g)\n", reportedScale_);
+    else if (scale_ < monitorScale_) printf(" (the screen suggests %.3g; reduced to fit it)\n", monitorScale_);
+    else if (reportedScale_ == 1 && densityScale_ != 1)
+        printf(" (guessed from the screen's %d dpi; the desktop reports 1)\n", screenDpi_);
+    else printf(" (from the desktop)\n");
+    printf("        Ctrl + and Ctrl - change the scale and it is remembered; Ctrl 0 resets it\n");
 }
 
 // Rebuilds the style for one scale. ImGui can only scale a style up from its
@@ -438,6 +504,9 @@ void Viewer::applyScale(float scale) {
     scale_ = std::clamp(scale, 0.25f, 8.0f);
     ImGuiStyle style;
     ImGui::StyleColorsDark(&style);
+    // The default hover colour is bright enough to hide the grey text on a row.
+    style.Colors[ImGuiCol_HeaderHovered].w = 0.42f;
+    style.Colors[ImGuiCol_HeaderActive].w = 0.55f;
     style.FrameRounding = style.GrabRounding = style.ChildRounding = 3;
     style.WindowBorderSize = 0;
     style.FontSizeBase = 15;
@@ -457,15 +526,19 @@ void Viewer::updateScale() {
         applyScale(automaticScale());
     }
     if (wantedScale_ != 0) {
-        char text[64];
-        snprintf(text, sizeof text, "interface scale %.3g%s", scale_, scaleFromMonitor_ ? " (automatic)" : "");
+        // The choice is kept for the next run; resetting forgets it.
+        const bool kept = saveScale(scaleFromMonitor_ ? 0 : scale_);
+        char text[96];
+        snprintf(text, sizeof text, "interface scale %.3g%s", scale_,
+                 scaleFromMonitor_ ? " (automatic)" : kept ? " (remembered)" : "");
         status_ = text;
         statusIsError_ = false;
         wantedScale_ = 0;
     }
     const float reported = saneScale(ImGui_ImplGlfw_GetContentScaleForWindow(window_));
-    if (reported != monitorScale_) {
-        monitorScale_ = reported;
+    if (reported != reportedScale_) {
+        reportedScale_ = reported;
+        monitorScale_ = reportedScale_ != 1 ? reportedScale_ : densityScale_;
         if (scaleFromMonitor_) applyScale(automaticScale());
     }
 }

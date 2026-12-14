@@ -46,8 +46,9 @@ const char* kUsage =
     "      --frames <n>     number of frames to run (run and live only;\n"
     "                       overrides the project)\n"
     "      --scale <n>      size of the interface (view only), 1 for a\n"
-    "                       standard-density screen; default: from the monitor.\n"
-    "                       Ctrl + and Ctrl - change it while running.\n"
+    "                       standard-density screen, for this run only. The\n"
+    "                       default comes from the desktop. Ctrl + and Ctrl -\n"
+    "                       change it while running and are remembered.\n"
     "      --device <name>  use the Vulkan device whose name contains <name>\n"
     "      --validate       enable the Vulkan validation layer\n";
 
