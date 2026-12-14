@@ -43,10 +43,64 @@ add_executable(gpuspy src/main.cpp)
 target_link_libraries(gpuspy PRIVATE gpuspy_core)
 target_compile_options(gpuspy PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 
-# The preview window (`gpuspy view`) needs GLFW; everything else builds without
-# it. Dear ImGui comes with the sources, in third_party/imgui.
-find_package(glfw3 3.3 QUIET CONFIG HINTS "$ENV{GLFW_ROOT}")
-if(glfw3_FOUND)
+# The preview window (`gpuspy view`). GLFW and Dear ImGui come with the sources
+# and are compiled in, so nothing has to be installed for it.
+#
+# On Linux GLFW is built for X11; on a Wayland desktop the window goes through
+# XWayland. It compiles against the headers in third_party/x11-headers and
+# loads the X11 libraries at run time, so no development packages are needed.
+# Elsewhere an installed GLFW is used if there is one (GLFW_ROOT can point at it).
+set(GPUSPY_VIEW OFF)
+set(GPUSPY_VIEW_DEFINES "")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(GLFW_SRC third_party/glfw/src)
+    add_library(glfw STATIC
+        ${GLFW_SRC}/context.c
+        ${GLFW_SRC}/init.c
+        ${GLFW_SRC}/input.c
+        ${GLFW_SRC}/monitor.c
+        ${GLFW_SRC}/platform.c
+        ${GLFW_SRC}/vulkan.c
+        ${GLFW_SRC}/window.c
+        ${GLFW_SRC}/egl_context.c
+        ${GLFW_SRC}/osmesa_context.c
+        ${GLFW_SRC}/null_init.c
+        ${GLFW_SRC}/null_monitor.c
+        ${GLFW_SRC}/null_window.c
+        ${GLFW_SRC}/null_joystick.c
+        ${GLFW_SRC}/posix_module.c
+        ${GLFW_SRC}/posix_time.c
+        ${GLFW_SRC}/posix_thread.c
+        ${GLFW_SRC}/posix_poll.c
+        ${GLFW_SRC}/x11_init.c
+        ${GLFW_SRC}/x11_monitor.c
+        ${GLFW_SRC}/x11_window.c
+        ${GLFW_SRC}/xkb_unicode.c
+        ${GLFW_SRC}/glx_context.c
+        ${GLFW_SRC}/linux_joystick.c
+    )
+    set_target_properties(glfw PROPERTIES C_STANDARD 99)
+    target_include_directories(glfw SYSTEM PUBLIC third_party/glfw/include)
+    target_include_directories(glfw PRIVATE third_party/x11-headers)
+    target_compile_definitions(glfw PRIVATE _GLFW_X11 _DEFAULT_SOURCE)
+    find_package(Threads REQUIRED)
+    target_link_libraries(glfw PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m)
+    set(GPUSPY_VIEW ON)
+    # This GLFW has one backend, so Dear ImGui need not look for the others.
+    set(GPUSPY_VIEW_DEFINES "IMGUI_IMPL_GLFW_DISABLE_X11=" "IMGUI_IMPL_GLFW_DISABLE_WAYLAND=")
+    message(STATUS "preview window: on (GLFW 3.4 from third_party, X11)")
+else()
+    find_package(glfw3 3.3 QUIET CONFIG HINTS "$ENV{GLFW_ROOT}")
+    if(glfw3_FOUND)
+        set(GPUSPY_VIEW ON)
+        message(STATUS "preview window: on (GLFW ${glfw3_VERSION})")
+    else()
+        message(STATUS "preview window: off. GLFW was not found; install it or set GLFW_ROOT "
+                       "to build 'gpuspy view'.")
+    endif()
+endif()
+
+if(GPUSPY_VIEW)
     add_library(imgui STATIC
         third_party/imgui/imgui.cpp
         third_party/imgui/imgui_draw.cpp
@@ -62,14 +116,11 @@ if(glfw3_FOUND)
         "IMGUI_IMPL_VULKAN_VOLK_FILENAME=<volk/volk.h>"
         IMGUI_DISABLE_OBSOLETE_FUNCTIONS
         IMGUI_DISABLE_DEMO_WINDOWS
-        GLFW_INCLUDE_NONE)
+        GLFW_INCLUDE_NONE
+        PRIVATE ${GPUSPY_VIEW_DEFINES})
     target_link_libraries(imgui PUBLIC gpuspy_core glfw)
 
     target_sources(gpuspy PRIVATE src/view.cpp)
     target_compile_definitions(gpuspy PRIVATE GPUSPY_HAS_VIEW)
     target_link_libraries(gpuspy PRIVATE imgui)
-    message(STATUS "preview window: on (GLFW ${glfw3_VERSION})")
-else()
-    message(STATUS "preview window: off. GLFW was not found; install it (libglfw3-dev) or set "
-                   "GLFW_ROOT to build 'gpuspy view'.")
 endif()

@@ -10,6 +10,7 @@ namespace gpuspy {
 struct ViewOptions {
     std::string project;
     std::string out = "gpuspy-out"; // where "Save capture" writes
+    float scale = 0;                // size of the interface; 0 takes it from the monitor
 };
 
 // Opens the window and returns when it is closed. `host.gpuOptions` may carry

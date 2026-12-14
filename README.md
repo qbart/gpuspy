@@ -13,7 +13,9 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 ## Build
 
 Needs the Slang SDK (`SLANG_ROOT`), the Vulkan SDK (`VULKAN_SDK`), CMake and
-Ninja. GLFW is optional and only needed for the preview window.
+Ninja. Everything else, including GLFW and Dear ImGui for the preview window,
+comes with the sources and is compiled in. On Linux the window uses X11
+(XWayland on a Wayland desktop).
 
 ```
 make
@@ -30,6 +32,7 @@ cmake --build build
 ## Use
 
 ```
+gpuspy new     <directory>                     create a starter project there
 gpuspy inspect <shader.slang | project.json>   list a shader's inputs and watches
 gpuspy run     <project.json>                  render and write captures to gpuspy-out/
 gpuspy live    <project.json>                  run again whenever a file changes

@@ -174,6 +174,9 @@ std::string join(const float* v, uint32_t n, const char* format, const bool* val
 }
 
 // A watched value at one pixel, written the way its type reads best.
+// A monitor scale that can be used: some window systems report 0 or nonsense.
+float saneScale(float scale) { return scale >= 0.5f && scale <= 4.0f ? scale : 1.0f; }
+
 std::string valueText(const WatchResult& watch, const float* v) {
     std::string out;
     char text[40];
@@ -244,6 +247,9 @@ public:
 private:
     void create();
     void destroy();
+    float automaticScale() const { return std::min(monitorScale_, fitScale_); }
+    void applyScale(float scale);
+    void updateScale();
 
     Picture makePicture(uint32_t width, uint32_t height);
     void destroyPicture(Picture& picture);
@@ -286,7 +292,13 @@ private:
     VkSemaphore acquired_ = VK_NULL_HANDLE;
     bool rebuildSwapchain_ = false;
     bool imguiContext_ = false, imguiGlfw_ = false, imguiVulkan_ = false;
+    // Size of the interface. monitorScale_ is what the window system reports;
+    // scale_ is what is in use, which the user can override.
+    float monitorScale_ = 1;
+    float fitScale_ = 8; // largest scale at which the layout fits the first window
     float scale_ = 1;
+    bool scaleFromMonitor_ = true;
+    float wantedScale_ = 0; // set by a key; applied between frames
 
     // The project as it last loaded, and what the last attempt said.
     std::unique_ptr<Session> session_;
@@ -336,9 +348,22 @@ void Viewer::create() {
 
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     std::string title = "gpuspy - " + std::filesystem::path(options_.project).filename().string();
-    scale_ = ImGui_ImplGlfw_GetContentScaleForMonitor(glfwGetPrimaryMonitor());
-    if (!(scale_ >= 0.5f && scale_ <= 8.0f)) scale_ = 1;
-    window_ = glfwCreateWindow((int)(1440 * scale_), (int)(900 * scale_), title.c_str(), nullptr, nullptr);
+    GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+    monitorScale_ = saneScale(ImGui_ImplGlfw_GetContentScaleForMonitor(monitor));
+    // The window follows the monitor's scale but never exceeds the screen: a
+    // desktop that reports a larger scale than it shows would otherwise get a
+    // window whose toolbar and panels are off screen.
+    int windowWidth = (int)(1440 * monitorScale_), windowHeight = (int)(900 * monitorScale_);
+    int areaX = 0, areaY = 0, areaWidth = 0, areaHeight = 0;
+    if (monitor) glfwGetMonitorWorkarea(monitor, &areaX, &areaY, &areaWidth, &areaHeight);
+    if (areaWidth > 0 && areaHeight > 0) {
+        windowWidth = std::min(windowWidth, std::max(640, (int)(areaWidth * 0.92f)));
+        windowHeight = std::min(windowHeight, std::max(400, (int)(areaHeight * 0.88f)));
+    }
+    // If the window had to shrink, the screen is smaller than its scale
+    // suggests; a smaller interface keeps the toolbar and panels in view.
+    if (windowWidth < (int)(1440 * monitorScale_)) fitScale_ = std::max(1.0f, windowWidth / 1100.0f);
+    window_ = glfwCreateWindow(windowWidth, windowHeight, title.c_str(), nullptr, nullptr);
     if (!window_) throw std::runtime_error("cannot open a window");
     check(glfwCreateWindowSurface(gpu.instance, window_, nullptr, &surface_), "creating the window surface");
 
@@ -367,14 +392,9 @@ void Viewer::create() {
     imguiContext_ = true;
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr; // the layout is fixed; leave no settings file behind
-    ImGui::StyleColorsDark();
-    ImGuiStyle& style = ImGui::GetStyle();
-    style.FrameRounding = style.GrabRounding = style.ChildRounding = 3;
-    style.WindowBorderSize = 0;
-    style.FontSizeBase = 15;
-    style.ScaleAllSizes(scale_);
-    style.FontScaleDpi = scale_;
     io.Fonts->AddFontDefaultVector();
+    scaleFromMonitor_ = options_.scale <= 0;
+    applyScale(scaleFromMonitor_ ? automaticScale() : options_.scale);
 
     ImGui_ImplGlfw_InitForVulkan(window_, true);
     imguiGlfw_ = true;
@@ -395,6 +415,59 @@ void Viewer::create() {
     init.CheckVkResultFn = [](VkResult result) { check(result, "drawing the interface"); };
     if (!ImGui_ImplVulkan_Init(&init)) throw GpuError("setting up the interface renderer failed");
     imguiVulkan_ = true;
+
+    // Scaling goes wrong in ways that cannot be seen from here, so say what was
+    // decided and how to change it.
+    int framebufferWidth = 0, framebufferHeight = 0;
+    glfwGetWindowSize(window_, &windowWidth, &windowHeight);
+    glfwGetFramebufferSize(window_, &framebufferWidth, &framebufferHeight);
+    printf("window: %d x %d", windowWidth, windowHeight);
+    if (framebufferWidth != windowWidth || framebufferHeight != windowHeight)
+        printf(" (%d x %d pixels)", framebufferWidth, framebufferHeight);
+    if (areaWidth > 0) printf(" on a %d x %d screen", areaWidth, areaHeight);
+    printf(", interface scale %.3g", scale_);
+    if (!scaleFromMonitor_) printf(" (from --scale; the monitor reports %.3g)\n", monitorScale_);
+    else if (scale_ < monitorScale_) printf(" (the monitor reports %.3g; reduced to fit the screen)\n", monitorScale_);
+    else printf(" (from the monitor)\n");
+    printf("        --scale <n> sets the scale; Ctrl + and Ctrl - change it, Ctrl 0 resets it\n");
+}
+
+// Rebuilds the style for one scale. ImGui can only scale a style up from its
+// current sizes, so each change starts again from the defaults.
+void Viewer::applyScale(float scale) {
+    scale_ = std::clamp(scale, 0.25f, 8.0f);
+    ImGuiStyle style;
+    ImGui::StyleColorsDark(&style);
+    style.FrameRounding = style.GrabRounding = style.ChildRounding = 3;
+    style.WindowBorderSize = 0;
+    style.FontSizeBase = 15;
+    style.ScaleAllSizes(scale_);
+    style.FontScaleDpi = scale_;
+    ImGui::GetStyle() = style;
+}
+
+// Runs between frames: takes a scale asked for with the keyboard, or follows
+// the monitor when the window moves to one with another scale.
+void Viewer::updateScale() {
+    if (wantedScale_ > 0) {
+        applyScale(wantedScale_);
+        scaleFromMonitor_ = false;
+    } else if (wantedScale_ < 0) {
+        scaleFromMonitor_ = true;
+        applyScale(automaticScale());
+    }
+    if (wantedScale_ != 0) {
+        char text[64];
+        snprintf(text, sizeof text, "interface scale %.3g%s", scale_, scaleFromMonitor_ ? " (automatic)" : "");
+        status_ = text;
+        statusIsError_ = false;
+        wantedScale_ = 0;
+    }
+    const float reported = saneScale(ImGui_ImplGlfw_GetContentScaleForWindow(window_));
+    if (reported != monitorScale_) {
+        monitorScale_ = reported;
+        if (scaleFromMonitor_) applyScale(automaticScale());
+    }
 }
 
 void Viewer::destroy() {
@@ -685,7 +758,18 @@ void Viewer::setPlaying(bool playing, double now) {
 
 void Viewer::keys() {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.WantTextInput || !session_) return;
+    if (io.WantTextInput) return;
+    // The interface scale, like a browser's zoom. These work with nothing
+    // loaded too. The change is applied before the next frame starts.
+    if (io.KeyCtrl) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Equal) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd))
+            wantedScale_ = std::min(scale_ * 1.1f, 8.0f);
+        if (ImGui::IsKeyPressed(ImGuiKey_Minus) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract))
+            wantedScale_ = std::max(scale_ / 1.1f, 0.25f);
+        if (ImGui::IsKeyPressed(ImGuiKey_0, false) || ImGui::IsKeyPressed(ImGuiKey_Keypad0, false))
+            wantedScale_ = -1;
+    }
+    if (!session_) return;
     const double now = glfwGetTime();
     if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) setPlaying(!playing_, now);
     if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) playing_ = false, step(1);
@@ -1237,6 +1321,7 @@ int Viewer::run() {
             if (!swapchain_->resize((uint32_t)width, (uint32_t)height)) continue;
         }
 
+        updateScale();
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();

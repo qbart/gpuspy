@@ -11,13 +11,6 @@
 BUILD_DIR := build-release
 BIN_DIR   ?= $(HOME)/bin
 
-# GLFW for the preview window: used only when no GLFW_ROOT is given and this
-# directory exists. A system libglfw3-dev is found without it.
-ifneq ($(wildcard $(HOME)/sdk/glfw),)
-    GLFW_ROOT ?= $(HOME)/sdk/glfw
-    export GLFW_ROOT
-endif
-
 .PHONY: release build install clean
 
 release: install
