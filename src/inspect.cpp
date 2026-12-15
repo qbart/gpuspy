@@ -221,7 +221,9 @@ std::vector<WatchStats> Inspector::readStats(size_t index, std::vector<WatchResu
         watches[layer].components = meta & 0xff;
         for (int c = 0; c < 4; c++) {
             s.finite[c] = finite[c] > 0;
-            if (finite[c]) s.mean[c] = sum[c] / (double)finite[c];
+            // The rows are summed in single precision, so the mean of many equal
+            // values can land a hair outside them; a mean is never outside.
+            if (finite[c]) s.mean[c] = std::clamp(sum[c] / (double)finite[c], (double)s.min[c], (double)s.max[c]);
         }
         if (watches[layer].kind != WatchKind::Trigger) s.fired = 0;
     }

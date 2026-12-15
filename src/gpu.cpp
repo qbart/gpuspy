@@ -110,10 +110,12 @@ Gpu::Gpu(const GpuOptions& options) {
         std::vector<VkQueueFamilyProperties> families(familyCount);
         vkGetPhysicalDeviceQueueFamilyProperties(candidate, &familyCount, families.data());
         int family = -1;
+        uint32_t familyTimestampBits = 0;
         for (uint32_t i = 0; i < familyCount; i++) {
             if (!(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
             if (options.canPresent && !options.canPresent(instance, candidate, i)) continue;
             family = (int)i;
+            familyTimestampBits = families[i].timestampValidBits;
             break;
         }
         if (family < 0) continue;
@@ -139,6 +141,7 @@ Gpu::Gpu(const GpuOptions& options) {
             queueFamily = (uint32_t)family;
             properties = props;
             portabilitySubset = subset;
+            timestampBits = props.limits.timestampPeriod > 0 ? familyTimestampBits : 0;
         }
     }
     if (bestScore < 0)
@@ -313,6 +316,44 @@ void Gpu::endCommands(VkCommandBuffer cmd) {
     check(vkWaitForFences(device, 1, &fence_, VK_TRUE, UINT64_MAX), "waiting for the GPU");
     check(vkResetFences(device, 1, &fence_), "resetting the fence");
     vkFreeCommandBuffers(device, commandPool, 1, &cmd);
+}
+
+GpuTimer::GpuTimer(Gpu& gpu, uint32_t maxMarks) : gpu_(gpu), capacity_(maxMarks + 1) {
+    if (!gpu_.timestampBits) return;
+    VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    info.queryCount = capacity_;
+    check(vkCreateQueryPool(gpu_.device, &info, nullptr, &pool_), "creating the timestamp queries");
+}
+
+GpuTimer::~GpuTimer() {
+    if (pool_) vkDestroyQueryPool(gpu_.device, pool_, nullptr);
+}
+
+void GpuTimer::begin(VkCommandBuffer cmd) {
+    used_ = 0;
+    if (!pool_) return;
+    vkCmdResetQueryPool(cmd, pool_, 0, capacity_);
+    mark(cmd);
+}
+
+void GpuTimer::mark(VkCommandBuffer cmd) {
+    if (!pool_ || used_ == capacity_) return;
+    // At the end of the pipeline: when everything recorded so far is done.
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool_, used_++);
+}
+
+std::vector<double> GpuTimer::read() {
+    std::vector<double> out;
+    if (!pool_ || used_ < 2) return out;
+    std::vector<uint64_t> ticks(used_);
+    VkResult result = vkGetQueryPoolResults(gpu_.device, pool_, 0, used_, used_ * sizeof(uint64_t), ticks.data(),
+                                            sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+    if (result != VK_SUCCESS) return out;
+    const uint64_t mask = gpu_.timestampBits >= 64 ? ~0ull : (1ull << gpu_.timestampBits) - 1;
+    const double msPerTick = gpu_.properties.limits.timestampPeriod * 1e-6;
+    for (uint32_t i = 1; i < used_; i++) out.push_back((double)((ticks[i] - ticks[i - 1]) & mask) * msPerTick);
+    return out;
 }
 
 void transition(VkCommandBuffer cmd, const Image& image, VkImageLayout from, VkImageLayout to) {

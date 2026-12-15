@@ -43,6 +43,26 @@ struct Host {
 //            which shows pictures made on the GPU and reads single pixels.
 enum class Readback { Full, Summary };
 
+// Where the time of one Session::render() went, in milliseconds.
+struct RenderTiming {
+    // On the CPU, one after the other; together they are the whole call.
+    double record = 0; // setting the inputs and recording the commands
+    double wait = 0;   // from handing them to the GPU until it was done
+    double read = 0;   // turning what came back into frames and statistics
+
+    // On the GPU, inside `wait`. Only on devices with timestamps.
+    bool gpu = false;
+    std::vector<double> draw; // each pass, in the order they run
+    double inspect = 0;       // the statistics (Summary) or copying every pixel (Full)
+    double more = 0;          // what `more` added
+
+    double total() const { return record + wait + read; }
+    double gpuTotal() const;
+    // Moves every number `weight` of the way towards `sample`; with weights
+    // of 1, 1/2, 1/3, ... the result is the mean of the samples.
+    void blend(const RenderTiming& sample, double weight);
+};
+
 // Receives what a session has to say while it is being set up.
 struct Reporter {
     std::function<void(const std::string& line)> info;    // one line, no line break
@@ -86,6 +106,14 @@ public:
     Project project;
     std::vector<SessionPass> passes; // in the order they run
     bool anyWatch = false;
+    RenderTiming timing;             // of the frame rendered last
+
+    // Changes how much render() brings to the CPU from the next frame on.
+    void setReadback(Readback readback);
+
+    // A timing of this session in words, a line for the CPU and, where the
+    // device has timestamps, one for the GPU.
+    std::vector<std::string> describeTiming(const RenderTiming& timing) const;
 
     FrameTime timeOf(uint32_t frame) const;
 
@@ -104,9 +132,11 @@ public:
     void readAll();
 
 private:
+    Host* host_ = nullptr;
     Gpu* gpu_ = nullptr;
     Inspector* inspector_ = nullptr; // set for Summary sessions
     Readback readback_ = Readback::Full;
+    std::unique_ptr<GpuTimer> timer_;
 };
 
 } // namespace gpuspy

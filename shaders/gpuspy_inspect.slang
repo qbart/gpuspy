@@ -81,9 +81,12 @@ void statsMain(uint3 id : SV_DispatchThreadID)
             float f = v[c];
             if (s.finite[c] == 0) { s.lo[c] = f; s.hi[c] = f; }
             else { s.lo[c] = min(s.lo[c], f); s.hi[c] = max(s.hi[c], f); }
-            float term = f - lost[c];
-            float next = s.sum[c] + term;
-            lost[c] = (next - s.sum[c]) - term;
+            // `precise` keeps the compiler and the driver from simplifying
+            // the correction away: algebraically it is always zero.
+            precise float term = f - lost[c];
+            precise float next = s.sum[c] + term;
+            precise float correction = (next - s.sum[c]) - term;
+            lost[c] = correction;
             s.sum[c] = next;
             s.finite[c]++;
         }

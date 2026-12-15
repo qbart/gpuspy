@@ -1,5 +1,6 @@
 #include "session.h"
 
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <set>
@@ -56,6 +57,7 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
     }
 
     Gpu& gpu = host.device();
+    host_ = &host;
     gpu_ = &gpu;
     const char* plural = project.frames == 1 ? "" : "s";
     say("device  %s%s", gpu.deviceName.c_str(), gpu.softwareDevice ? " (software renderer)" : "");
@@ -153,8 +155,62 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
     }
 
     for (auto& program : programs) anyWatch = anyWatch || !program.watches.empty();
+    setReadback(readback);
+    timer_ = std::make_unique<GpuTimer>(gpu, (uint32_t)passes.size() + 2);
+}
+
+void Session::setReadback(Readback readback) {
     readback_ = readback;
-    if (readback_ == Readback::Summary) inspector_ = &host.inspect();
+    if (readback_ == Readback::Summary) inspector_ = &host_->inspect();
+}
+
+double RenderTiming::gpuTotal() const {
+    double sum = inspect + more;
+    for (double ms : draw) sum += ms;
+    return sum;
+}
+
+void RenderTiming::blend(const RenderTiming& sample, double weight) {
+    auto towards = [weight](double& value, double target) { value += (target - value) * weight; };
+    towards(record, sample.record);
+    towards(wait, sample.wait);
+    towards(read, sample.read);
+    if (!sample.gpu) return;
+    if (!gpu || draw.size() != sample.draw.size()) {
+        // The first sample with GPU times: nothing to move away from.
+        gpu = true;
+        draw = sample.draw;
+        inspect = sample.inspect;
+        more = sample.more;
+        return;
+    }
+    for (size_t i = 0; i < draw.size(); i++) towards(draw[i], sample.draw[i]);
+    towards(inspect, sample.inspect);
+    towards(more, sample.more);
+}
+
+std::vector<std::string> Session::describeTiming(const RenderTiming& t) const {
+    char text[256];
+    std::vector<std::string> lines;
+    snprintf(text, sizeof text, "render  %.2f ms per frame: record %.2f, submit and wait %.2f, read %.2f",
+             t.total(), t.record, t.wait, t.read);
+    lines.push_back(text);
+    if (!t.gpu) return lines;
+    snprintf(text, sizeof text, "GPU     %.2f ms:", t.gpuTotal());
+    std::string line = text;
+    for (size_t i = 0; i < t.draw.size() && i < passes.size(); i++) {
+        if (project.hasPassList) snprintf(text, sizeof text, " draw %s %.2f,", passes[i].pass->name.c_str(), t.draw[i]);
+        else snprintf(text, sizeof text, " draw %.2f,", t.draw[i]);
+        line += text;
+    }
+    snprintf(text, sizeof text, " %s %.2f", readback_ == Readback::Summary ? "statistics" : "readback", t.inspect);
+    line += text;
+    if (t.more > 0) {
+        snprintf(text, sizeof text, ", other %.2f", t.more);
+        line += text;
+    }
+    lines.push_back(line);
+    return lines;
 }
 
 FrameTime Session::timeOf(uint32_t frame) const {
@@ -162,6 +218,12 @@ FrameTime Session::timeOf(uint32_t frame) const {
 }
 
 std::string Session::render(uint32_t frame, const std::function<void(VkCommandBuffer)>& more) {
+    using Clock = std::chrono::steady_clock;
+    auto since = [](Clock::time_point from, Clock::time_point to) {
+        return std::chrono::duration<double, std::milli>(to - from).count();
+    };
+    const Clock::time_point started = Clock::now();
+    Clock::time_point recorded;
     const FrameTime time = timeOf(frame);
     std::vector<const Renderer*> renderers;
     for (auto& state : passes) {
@@ -184,13 +246,23 @@ std::string Session::render(uint32_t frame, const std::function<void(VkCommandBu
 
     // The whole frame in one submit: every pass, then what is wanted of them.
     gpu_->submit([&](VkCommandBuffer cmd) {
-        for (auto& state : passes) state.renderer->draw(cmd);
+        timer_->begin(cmd);
+        for (auto& state : passes) {
+            state.renderer->draw(cmd);
+            timer_->mark(cmd);
+        }
         if (readback_ == Readback::Full)
             for (auto& state : passes) state.renderer->copyFrame(cmd);
         else
             inspector_->recordStats(cmd, renderers);
-        if (more) more(cmd);
+        timer_->mark(cmd);
+        if (more) {
+            more(cmd);
+            timer_->mark(cmd);
+        }
+        recorded = Clock::now();
     });
+    const Clock::time_point done = Clock::now();
 
     std::string firedBy;
     for (size_t p = 0; p < passes.size(); p++) {
@@ -210,6 +282,18 @@ std::string Session::render(uint32_t frame, const std::function<void(VkCommandBu
             if (watch.trigger && state.stats[i].fired && firedBy.empty())
                 firedBy = (project.hasPassList ? state.pass->name + ": " : "") + "CAPTURE_IF(" + watch.name + ")";
         }
+    }
+
+    timing = {};
+    timing.record = since(started, recorded);
+    timing.wait = since(recorded, done);
+    timing.read = since(done, Clock::now());
+    const std::vector<double> spans = timer_->read();
+    if (spans.size() >= passes.size() + 1) {
+        timing.gpu = true;
+        timing.draw.assign(spans.begin(), spans.begin() + passes.size());
+        timing.inspect = spans[passes.size()];
+        if (spans.size() > passes.size() + 1) timing.more = spans[passes.size() + 1];
     }
     return firedBy;
 }

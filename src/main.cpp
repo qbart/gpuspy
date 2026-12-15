@@ -44,8 +44,9 @@ const char* kUsage =
     "      watch, reads the values under the mouse and reloads on change.\n"
     "  gpuspy check <project.json> [options]\n"
     "      Compare the statistics, pictures and pixel values the window gets\n"
-    "      from the GPU with the same computed on the CPU. For trying a new\n"
-    "      GPU or driver; exits with 1 if they disagree.\n"
+    "      from the GPU with the same computed on the CPU, then print how\n"
+    "      long a frame takes and where the time goes. For trying a new GPU\n"
+    "      or driver; exits with 1 if GPU and CPU disagree.\n"
     "options for run, live and view:\n"
     "      --out <dir>      where to write captures (default: gpuspy-out)\n"
     "      --frames <n>     number of frames to run (run and live only;\n"
@@ -328,6 +329,11 @@ int run(Host& host, const std::string& projectPath, const RunOptions& options,
     const Project& project = session.project;
     const bool passList = project.hasPassList;
     Gpu& gpu = host.device();
+    // Every frame adds its statistics to the timeline, but only the frames
+    // that are captured need every pixel. So in a run of several frames the
+    // GPU works out the statistics and the pixels are fetched when wanted.
+    const bool onDemand = project.frames > 1;
+    if (onDemand) session.setReadback(Readback::Summary);
 
     // A project with a pass list keeps each pass in its own folder.
     auto passDir = [&](const std::string& base, const SessionPass& state) {
@@ -347,6 +353,11 @@ int run(Host& host, const std::string& projectPath, const RunOptions& options,
     for (uint32_t i = 0; i < project.frames; i++) {
         const FrameTime time = session.timeOf(i);
         const std::string firedBy = session.render(i);
+        bool haveEveryPixel = !onDemand;
+        auto fetchEveryPixel = [&] {
+            if (!haveEveryPixel) session.readAll();
+            haveEveryPixel = true;
+        };
 
         for (auto& state : session.passes) {
             if (!timeline.is_open()) break;
@@ -373,6 +384,7 @@ int run(Host& host, const std::string& projectPath, const RunOptions& options,
                 char name[64];
                 snprintf(name, sizeof name, "trigger_frame_%04u", i);
                 std::string dir = (std::filesystem::path(outDir) / name).string();
+                fetchEveryPixel();
                 for (auto& state : session.passes) {
                     state.info.reason = firedBy;
                     writeCapture(passDir(dir, state), state.frame, state.stats, state.info);
@@ -383,6 +395,7 @@ int run(Host& host, const std::string& projectPath, const RunOptions& options,
 
         if (i + 1 == project.frames) {
             printf("\nframe %u (t=%.3fs) -> %s\n", i, time.time, outDir.c_str());
+            fetchEveryPixel();
             for (auto& state : session.passes) {
                 state.info.reason = "last frame";
                 writeCapture(passDir(outDir, state), state.frame, state.stats, state.info);
@@ -536,6 +549,17 @@ int check(Host& host, const std::string& projectPath, uint32_t frames) {
     if (problems > 20) printf("  ... and %u more\n", problems - 20);
     printf("%u frame%s, %u comparisons: %s\n", count, count == 1 ? "" : "s", compared,
            problems ? "the GPU and the CPU disagree" : "the GPU and the CPU agree");
+
+    // How long a frame takes the way the window renders it.
+    session.setReadback(Readback::Summary);
+    const uint32_t warmUp = 3, timed = 30;
+    RenderTiming mean;
+    for (uint32_t i = 0; i < warmUp + timed; i++) {
+        session.render(i % session.project.frames);
+        if (i >= warmUp) mean.blend(session.timing, 1.0 / (i - warmUp + 1));
+    }
+    printf("timing  as the window renders it, mean of %u frames\n", timed);
+    for (auto& line : session.describeTiming(mean)) printf("%s\n", line.c_str());
     if (problems) return 1;
     return gpu.validationErrors ? 2 : 0;
 }

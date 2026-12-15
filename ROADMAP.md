@@ -4,22 +4,21 @@ Things known to be worth doing, not yet done.
 
 ## Performance
 
-- **Find out where the remaining frame time goes.** The window no longer copies
-  every watch to the CPU each frame: statistics and pictures are computed on
-  the GPU (`src/inspect.cpp`, `shaders/gpuspy_inspect.slang`) and only the pixel
-  under the mouse is read back. On an RTX 5090, `examples/mesh` (512x512, five
-  watches) went from 9.2 ms to 4.6 ms per frame, with the pictures taking under
-  0.1 ms. The 4.6 ms covered drawing the pass and its statistics, each with a
-  submit and a wait of its own.
-  Since then a step is one submit: every pass, the statistics of all of them
-  and the pixel under the mouse are recorded into one command buffer and waited
-  for once (`Session::render`), and the pictures are recorded into the frame
-  the window draws anyway, which nothing waits for. This has not been measured
-  on the RTX 5090 yet; the "render" line in the window's side panel is the
-  number to compare with 4.6 ms. What is left after that is the drawing and
-  the statistics themselves, and has not been broken down.
-- **Statistics rows.** The statistics shader writes one entry per image row and
-  watch (96 bytes) and the CPU merges them. A second reduction step on the GPU
-  would shrink that readback for tall images with many watches.
-- `gpuspy run` and `gpuspy live` still read every pixel back, because they write
-  every value to disk.
+- **Measure a frame on a real GPU.** `gpuspy check <project.json>` ends with how
+  long a frame takes the way the window renders it and where the time goes: on
+  the CPU (recording, waiting for the GPU, reading the results) and on the GPU
+  (each pass, the statistics). The window shows the same under "Loaded".
+  The last figure from an RTX 5090 is 4.6 ms per frame for `examples/mesh`
+  (512x512, five watches), taken when every pass and its statistics still had a
+  submit and a wait of their own. Since then a frame is one submit
+  (`Session::render`) and the pictures ride in the frame the window draws
+  anyway; that has only been timed on a software renderer, where drawing is
+  nearly all of the frame. What to do next depends on that measurement.
+
+## Looked at and left alone
+
+- **Reducing the statistics a second time on the GPU.** The statistics shader
+  writes one entry per image row and watch (96 bytes) and the CPU merges them.
+  Reading and merging takes 0.02 ms for 512 rows of five watches and 0.16 ms
+  for 4096 rows, so a second pass on the GPU has nothing to win. Worth another
+  look only if `read` in the timing turns out large on some device.

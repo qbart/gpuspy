@@ -59,6 +59,7 @@ public:
     VkPhysicalDeviceProperties properties{};
     std::string deviceName;
     bool softwareDevice = false;
+    uint32_t timestampBits = 0; // of the queue's timestamps; 0 when it has none
     bool validationEnabled = false;
     uint32_t validationErrors = 0; // messages of severity "error" seen so far
 
@@ -87,6 +88,27 @@ private:
 
     VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
+};
+
+// Measures how long stretches of one command buffer take on the GPU. begin()
+// goes first in the command buffer, a mark() after each stretch; once the
+// commands have run, read() gives the milliseconds from each mark to the next.
+// It gives nothing on a device whose queue has no timestamps.
+class GpuTimer {
+public:
+    GpuTimer(Gpu& gpu, uint32_t maxMarks);
+    ~GpuTimer();
+    GpuTimer(const GpuTimer&) = delete;
+    GpuTimer& operator=(const GpuTimer&) = delete;
+
+    void begin(VkCommandBuffer cmd);
+    void mark(VkCommandBuffer cmd);
+    std::vector<double> read();
+
+private:
+    Gpu& gpu_;
+    VkQueryPool pool_ = VK_NULL_HANDLE;
+    uint32_t capacity_ = 0, used_ = 0;
 };
 
 // Changes an image's layout. Uses conservative stage and access masks.

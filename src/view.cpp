@@ -437,7 +437,8 @@ private:
     bool needRender_ = false;
     bool lastFired_ = false;
     double nextFrameAt_ = 0;
-    double renderMs_ = 0; // drawing the passes, their statistics and the pixel under the mouse
+    RenderTiming timing_;      // of session_->render(), smoothed over the last frames
+    bool timingStarted_ = false;
     // The pixel read back last, and what it was read from.
     PixelProbe probe_;
     size_t probePass_ = 0;
@@ -831,6 +832,8 @@ void Viewer::reload(const std::vector<std::string>& changed) {
     vkDeviceWaitIdle(gpu_->device);
     session_ = std::move(fresh);
     renderSerial_++;
+    timing_ = {};
+    timingStarted_ = false;
     originals_ = std::move(originals);
     messages_ = std::move(messages);
     buildTiles();
@@ -847,23 +850,26 @@ void Viewer::reload(const std::vector<std::string>& changed) {
 
 void Viewer::renderFrame() {
     needRender_ = false;
-    auto started = std::chrono::steady_clock::now();
     std::string firedBy;
     // The pixel under the mouse is copied in the same submit as the frame.
     Renderer* probed = nullptr;
     if (probeAsked_ == renderSerial_ && probePass_ < session_->passes.size())
         probed = session_->passes[probePass_].renderer.get();
+    std::function<void(VkCommandBuffer)> more;
+    if (probed)
+        more = [&](VkCommandBuffer cmd) {
+            probed->copyPixel(cmd, (uint32_t)std::max(probeX_, 0), (uint32_t)std::max(probeY_, 0));
+        };
     try {
-        firedBy = session_->render(frame_, [&](VkCommandBuffer cmd) {
-            if (probed) probed->copyPixel(cmd, (uint32_t)std::max(probeX_, 0), (uint32_t)std::max(probeY_, 0));
-        });
+        firedBy = session_->render(frame_, more);
     } catch (const std::exception& e) {
         error_ = std::string("error while rendering: ") + e.what();
         fprintf(stderr, "%s\n", error_.c_str());
         playing_ = false;
         return;
     }
-    renderMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    timing_.blend(session_->timing, timingStarted_ ? 0.1 : 1.0);
+    timingStarted_ = true;
     renderSerial_++;
     if (probed) {
         probe_ = probed->pixel();
@@ -1666,7 +1672,8 @@ void Viewer::side() {
     ImGui::SeparatorText("Loaded");
     ImGui::PushTextWrapPos(0);
     for (auto& line : messages_) ImGui::TextDisabled("%s", line.c_str());
-    ImGui::TextDisabled("render  %.1f ms per frame", renderMs_);
+    if (timingStarted_)
+        for (auto& line : session_->describeTiming(timing_)) ImGui::TextDisabled("%s", line.c_str());
     ImGui::TextDisabled("watching %zu files for changes", watcher_.size());
     ImGui::PopTextWrapPos();
 }
