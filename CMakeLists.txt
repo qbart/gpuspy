@@ -50,28 +50,33 @@ target_compile_options(gpuspy PRIVATE -Wall -Wextra -Wno-missing-field-initializ
 # On Linux GLFW is built for X11; on a Wayland desktop the window goes through
 # XWayland. It compiles against the headers in third_party/x11-headers and
 # loads the X11 libraries at run time, so no development packages are needed.
+# On macOS it is built for Cocoa, against the system's frameworks.
 # Elsewhere an installed GLFW is used if there is one (GLFW_ROOT can point at it).
 set(GPUSPY_VIEW OFF)
 set(GPUSPY_VIEW_DEFINES "")
+set(GLFW_SRC third_party/glfw/src)
+# What every build of the bundled GLFW has.
+set(GLFW_COMMON
+    ${GLFW_SRC}/context.c
+    ${GLFW_SRC}/init.c
+    ${GLFW_SRC}/input.c
+    ${GLFW_SRC}/monitor.c
+    ${GLFW_SRC}/platform.c
+    ${GLFW_SRC}/vulkan.c
+    ${GLFW_SRC}/window.c
+    ${GLFW_SRC}/egl_context.c
+    ${GLFW_SRC}/osmesa_context.c
+    ${GLFW_SRC}/null_init.c
+    ${GLFW_SRC}/null_monitor.c
+    ${GLFW_SRC}/null_window.c
+    ${GLFW_SRC}/null_joystick.c
+    ${GLFW_SRC}/posix_module.c
+    ${GLFW_SRC}/posix_thread.c
+)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(GLFW_SRC third_party/glfw/src)
     add_library(glfw STATIC
-        ${GLFW_SRC}/context.c
-        ${GLFW_SRC}/init.c
-        ${GLFW_SRC}/input.c
-        ${GLFW_SRC}/monitor.c
-        ${GLFW_SRC}/platform.c
-        ${GLFW_SRC}/vulkan.c
-        ${GLFW_SRC}/window.c
-        ${GLFW_SRC}/egl_context.c
-        ${GLFW_SRC}/osmesa_context.c
-        ${GLFW_SRC}/null_init.c
-        ${GLFW_SRC}/null_monitor.c
-        ${GLFW_SRC}/null_window.c
-        ${GLFW_SRC}/null_joystick.c
-        ${GLFW_SRC}/posix_module.c
+        ${GLFW_COMMON}
         ${GLFW_SRC}/posix_time.c
-        ${GLFW_SRC}/posix_thread.c
         ${GLFW_SRC}/posix_poll.c
         ${GLFW_SRC}/x11_init.c
         ${GLFW_SRC}/x11_monitor.c
@@ -80,16 +85,33 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         ${GLFW_SRC}/glx_context.c
         ${GLFW_SRC}/linux_joystick.c
     )
-    set_target_properties(glfw PROPERTIES C_STANDARD 99)
-    target_include_directories(glfw SYSTEM PUBLIC third_party/glfw/include)
     target_include_directories(glfw PRIVATE third_party/x11-headers)
     target_compile_definitions(glfw PRIVATE _GLFW_X11 _DEFAULT_SOURCE)
-    find_package(Threads REQUIRED)
-    target_link_libraries(glfw PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m)
-    set(GPUSPY_VIEW ON)
     # This GLFW has one backend, so Dear ImGui need not look for the others.
     set(GPUSPY_VIEW_DEFINES "IMGUI_IMPL_GLFW_DISABLE_X11=" "IMGUI_IMPL_GLFW_DISABLE_WAYLAND=")
+    set(GPUSPY_VIEW ON)
     message(STATUS "preview window: on (GLFW 3.4 from third_party, X11)")
+elseif(APPLE)
+    enable_language(OBJC)
+    add_library(glfw STATIC
+        ${GLFW_COMMON}
+        ${GLFW_SRC}/cocoa_time.c
+        ${GLFW_SRC}/cocoa_init.m
+        ${GLFW_SRC}/cocoa_joystick.m
+        ${GLFW_SRC}/cocoa_monitor.m
+        ${GLFW_SRC}/cocoa_window.m
+        ${GLFW_SRC}/nsgl_context.m
+    )
+    target_compile_definitions(glfw PRIVATE _GLFW_COCOA)
+    target_link_libraries(glfw PRIVATE "-framework Cocoa" "-framework IOKit" "-framework CoreFoundation")
+    set(GPUSPY_VIEW ON)
+    message(STATUS "preview window: on (GLFW 3.4 from third_party, Cocoa)")
+endif()
+if(TARGET glfw)
+    set_target_properties(glfw PROPERTIES C_STANDARD 99)
+    target_include_directories(glfw SYSTEM PUBLIC third_party/glfw/include)
+    find_package(Threads REQUIRED)
+    target_link_libraries(glfw PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m)
 else()
     find_package(glfw3 3.3 QUIET CONFIG HINTS "$ENV{GLFW_ROOT}")
     if(glfw3_FOUND)

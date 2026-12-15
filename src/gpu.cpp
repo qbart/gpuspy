@@ -10,6 +10,10 @@ void check(VkResult result, const char* what) {
         throw GpuError(std::string(what) + " failed (VkResult " + std::to_string((int)result) + ")");
 }
 
+// A device that has this extension requires it to be enabled. Its name is
+// only in the beta headers.
+static const char* const kPortabilitySubset = "VK_KHR_portability_subset";
+
 static VKAPI_ATTR VkBool32 VKAPI_CALL onDebugMessage(
     VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
     const VkDebugUtilsMessengerCallbackDataEXT* data, void* user) {
@@ -51,6 +55,20 @@ Gpu::Gpu(const GpuOptions& options) {
     for (auto& name : options.instanceExtensions) extensions.push_back(name.c_str());
 
     VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    // Drivers that are not fully conformant, MoltenVK on macOS above all, are
+    // only listed to programs that ask for them this way.
+    {
+        uint32_t count = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> available(count);
+        vkEnumerateInstanceExtensionProperties(nullptr, &count, available.data());
+        for (uint32_t i = 0; i < count; i++)
+            if (!strcmp(available[i].extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+                extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+                instanceInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+                break;
+            }
+    }
     instanceInfo.pApplicationInfo = &app;
     instanceInfo.enabledLayerCount = (uint32_t)layers.size();
     instanceInfo.ppEnabledLayerNames = layers.data();
@@ -71,6 +89,7 @@ Gpu::Gpu(const GpuOptions& options) {
     vkEnumeratePhysicalDevices(instance, &deviceCount, devices.data());
 
     int bestScore = -1;
+    bool portabilitySubset = false; // the chosen device has the extension, which then has to be enabled
     for (VkPhysicalDevice candidate : devices) {
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(candidate, &props);
@@ -99,16 +118,16 @@ Gpu::Gpu(const GpuOptions& options) {
         }
         if (family < 0) continue;
 
-        if (options.canPresent) {
-            uint32_t extensionCount = 0;
-            vkEnumerateDeviceExtensionProperties(candidate, nullptr, &extensionCount, nullptr);
-            std::vector<VkExtensionProperties> available(extensionCount);
-            vkEnumerateDeviceExtensionProperties(candidate, nullptr, &extensionCount, available.data());
-            bool swapchain = false;
-            for (auto& extension : available)
-                swapchain = swapchain || !strcmp(extension.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-            if (!swapchain) continue;
+        uint32_t extensionCount = 0;
+        vkEnumerateDeviceExtensionProperties(candidate, nullptr, &extensionCount, nullptr);
+        std::vector<VkExtensionProperties> available(extensionCount);
+        vkEnumerateDeviceExtensionProperties(candidate, nullptr, &extensionCount, available.data());
+        bool swapchain = false, subset = false;
+        for (auto& extension : available) {
+            swapchain = swapchain || !strcmp(extension.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+            subset = subset || !strcmp(extension.extensionName, kPortabilitySubset);
         }
+        if (options.canPresent && !swapchain) continue;
 
         int score = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? 4
                     : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 3
@@ -119,6 +138,7 @@ Gpu::Gpu(const GpuOptions& options) {
             physical = candidate;
             queueFamily = (uint32_t)family;
             properties = props;
+            portabilitySubset = subset;
         }
     }
     if (bestScore < 0)
@@ -147,11 +167,11 @@ Gpu::Gpu(const GpuOptions& options) {
     deviceInfo.pNext = &f2;
     deviceInfo.queueCreateInfoCount = 1;
     deviceInfo.pQueueCreateInfos = &queueInfo;
-    const char* swapchainExtension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-    if (options.canPresent) {
-        deviceInfo.enabledExtensionCount = 1;
-        deviceInfo.ppEnabledExtensionNames = &swapchainExtension;
-    }
+    std::vector<const char*> deviceExtensions;
+    if (options.canPresent) deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    if (portabilitySubset) deviceExtensions.push_back(kPortabilitySubset);
+    deviceInfo.enabledExtensionCount = (uint32_t)deviceExtensions.size();
+    deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
     check(vkCreateDevice(physical, &deviceInfo, nullptr, &device), "creating the Vulkan device");
     volkLoadDevice(device);
     vkGetDeviceQueue(device, queueFamily, 0, &queue);

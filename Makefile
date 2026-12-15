@@ -19,8 +19,9 @@ release: install
 configure:
 	cmake -S . -B $(BUILD_DIR) -G Ninja -DCMAKE_BUILD_TYPE=Release
 
-# GLFW comes with the sources, so there is nothing to download: this compiles
-# it into $(BUILD_DIR)/libglfw.a, which `make build` then finds up to date.
+# GLFW comes with the sources (X11 on Linux, Cocoa on macOS), so there is
+# nothing to download: this compiles it into $(BUILD_DIR)/libglfw.a, which
+# `make build` then finds up to date.
 deps: configure
 	cmake --build $(BUILD_DIR) --target glfw
 
@@ -28,7 +29,8 @@ build: configure
 	cmake --build $(BUILD_DIR)
 
 install: build
-	install -D -m 755 $(BUILD_DIR)/gpuspy $(BIN_DIR)/gpuspy
+	mkdir -p $(BIN_DIR)
+	install -m 755 $(BUILD_DIR)/gpuspy $(BIN_DIR)/gpuspy
 	@echo "installed $(BIN_DIR)/gpuspy"
 
 clean:

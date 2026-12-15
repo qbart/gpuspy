@@ -328,6 +328,9 @@ const ImU32 kError = IM_COL32(255, 110, 100, 255);
 class Viewer {
 public:
     Viewer(Host& host, const ViewOptions& options) : host_(host), options_(options) {
+        // GLFW gets the Vulkan library gpuspy itself found rather than
+        // looking for one on its own, which on macOS can come out differently.
+        if (volkInitialize() == VK_SUCCESS) glfwInitVulkanLoader(vkGetInstanceProcAddr);
         if (!glfwInit()) {
             const char* why = nullptr;
             glfwGetError(&why);

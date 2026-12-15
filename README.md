@@ -15,7 +15,8 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 Needs the Slang SDK (`SLANG_ROOT`), the Vulkan SDK (`VULKAN_SDK`), CMake and
 Ninja. Everything else, including GLFW and Dear ImGui for the preview window,
 comes with the sources and is compiled in. On Linux the window uses X11
-(XWayland on a Wayland desktop).
+(XWayland on a Wayland desktop), on macOS Cocoa, with MoltenVK from the Vulkan
+SDK as the Vulkan driver.
 
 ```
 make
