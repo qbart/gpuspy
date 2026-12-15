@@ -2,6 +2,7 @@
 #
 #   make            build build-release/gpuspy and copy it to ~/bin/gpuspy
 #   make build      build only
+#   make deps       build only the bundled GLFW (third_party/glfw), ahead of the rest
 #   make clean      delete build-release
 #
 # SLANG_ROOT and VULKAN_SDK must be set (see README.md). The binary keeps the
@@ -11,12 +12,19 @@
 BUILD_DIR := build-release
 BIN_DIR   ?= $(HOME)/bin
 
-.PHONY: release build install clean
+.PHONY: release configure deps build install clean
 
 release: install
 
-build:
+configure:
 	cmake -S . -B $(BUILD_DIR) -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+# GLFW comes with the sources, so there is nothing to download: this compiles
+# it into $(BUILD_DIR)/libglfw.a, which `make build` then finds up to date.
+deps: configure
+	cmake --build $(BUILD_DIR) --target glfw
+
+build: configure
 	cmake --build $(BUILD_DIR)
 
 install: build

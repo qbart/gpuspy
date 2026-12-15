@@ -22,7 +22,8 @@ make
 ```
 
 builds a release binary in `build-release/` and copies it to `~/bin/gpuspy`
-(`make build` skips the copy). Or run CMake yourself:
+(`make build` skips the copy; `make deps` compiles only the bundled GLFW, which
+`make` otherwise does on the way). Or run CMake yourself:
 
 ```
 cmake -S . -B build -G Ninja
