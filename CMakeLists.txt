@@ -18,6 +18,21 @@ if(NOT DEFINED ENV{VULKAN_SDK})
 endif()
 set(VULKAN_INCLUDE "$ENV{VULKAN_SDK}/include")
 
+# The folder slang.h is in. A Slang package does not always name it: the one
+# that comes with the Vulkan SDK keeps its headers in include/slang.
+get_target_property(SLANG_PACKAGE_INCLUDES slang::slang INTERFACE_INCLUDE_DIRECTORIES)
+if(NOT SLANG_PACKAGE_INCLUDES)
+    set(SLANG_PACKAGE_INCLUDES "")
+endif()
+find_path(GPUSPY_SLANG_INCLUDE slang.h
+    HINTS ${SLANG_PACKAGE_INCLUDES} "$ENV{SLANG_ROOT}/include" "${VULKAN_INCLUDE}"
+    PATH_SUFFIXES slang
+    NO_DEFAULT_PATH)
+if(NOT GPUSPY_SLANG_INCLUDE)
+    message(FATAL_ERROR "slang.h was not found next to the Slang package; set SLANG_ROOT to the Slang SDK")
+endif()
+message(STATUS "slang.h: ${GPUSPY_SLANG_INCLUDE}")
+
 add_library(gpuspy_core STATIC
     src/shader.cpp
     src/gpu.cpp
@@ -34,6 +49,7 @@ add_library(gpuspy_core STATIC
 )
 target_include_directories(gpuspy_core PUBLIC src)
 target_include_directories(gpuspy_core SYSTEM PUBLIC "${VULKAN_INCLUDE}" third_party)
+target_include_directories(gpuspy_core SYSTEM PRIVATE "${GPUSPY_SLANG_INCLUDE}")
 target_compile_definitions(gpuspy_core PUBLIC VK_NO_PROTOTYPES
     PRIVATE GPUSPY_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 target_link_libraries(gpuspy_core PUBLIC slang::slang ${CMAKE_DL_LIBS})

@@ -1,6 +1,6 @@
 // Loads meshes from .obj, .gltf and .glb files into the same named streams the
 // built-in meshes have, filling in whatever the file does not provide.
-#include "math.h"
+#include "vecmath.h"
 #include "mesh.h"
 
 #include <cgltf.h>

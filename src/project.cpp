@@ -1,10 +1,12 @@
 #include "project.h"
 
-#include "math.h"
+#include "vecmath.h"
 
 #include <json.hpp>
 #include <stb_image.h>
 
+#include <cctype>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <set>

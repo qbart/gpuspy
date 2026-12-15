@@ -1,8 +1,9 @@
 #include "mesh.h"
 
-#include "math.h"
+#include "vecmath.h"
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <stdexcept>
 
