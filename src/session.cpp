@@ -53,6 +53,8 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
         for (auto& input : pass.inputs) {
             std::string from;
             bool depth;
+            for (auto& object : input.objects)
+                if (!object.own.meshFile.empty()) files.push_back(object.own.meshFile);
             if (input.text.empty() || input.text[0] == '@') continue;
             if (parsePassOutput(input.text, from, depth)) continue;
             // A name that is no texture after all is reported further down; a
@@ -103,6 +105,43 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
             Renderer& renderer = *state.renderer;
             if (program.compute()) say("%s", describeCompute(program, pass.render.width, pass.render.height).c_str());
 
+            // What the rays of a RaytracingAccelerationStructure can hit: the
+            // meshes listed, each where its model puts it.
+            auto placeRays = [&](const std::string& path, const std::vector<const RayObject*>& objects) {
+                SessionRays rays;
+                rays.path = path;
+                std::vector<MeshData> meshes;
+                for (const RayObject* object : objects) {
+                    const Placed* placed = &object->own;
+                    if (!object->from.empty()) {
+                        std::string other;
+                        parsePassMesh(object->from, other);
+                        const Pass* source = other.empty() ? &pass : project.findPass(other);
+                        if (!source)
+                            throw std::runtime_error("input \"" + path + "\": \"" + object->from +
+                                                     "\" names the pass \"" + other + "\", which does not exist");
+                        if (programs[(size_t)(source - project.passes.data())].compute())
+                            throw std::runtime_error("input \"" + path + "\": \"" + object->from + "\" asks for the "
+                                                     "mesh of " + (other.empty() ? "this pass" : "the pass \"" + other + "\"") +
+                                                     ", which runs a compute shader and has none; give a mesh "
+                                                     "of its own: { \"mesh\": \"sphere\" }");
+                        placed = source;
+                    }
+                    meshes.push_back(loadPassMesh(*placed));
+                    rays.objects.push_back(placed);
+                }
+                std::vector<const MeshData*> pointers;
+                for (auto& mesh : meshes) pointers.push_back(&mesh);
+                rays.scene = std::make_unique<RayScene>(gpu, pointers);
+                renderer.setRays(path, rays.scene->structure());
+                std::string names;
+                for (const RayObject* object : objects) names += (names.empty() ? "" : ", ") + object->describe();
+                say("rays    %s can hit %s: %llu triangles in %zu mesh%s", path.c_str(), names.c_str(),
+                    (unsigned long long)rays.scene->triangles(), objects.size(), objects.size() == 1 ? "" : "es");
+                state.textureNames[path] = names;
+                state.rays.push_back(std::move(rays));
+            };
+
             std::set<std::string> bound;
             for (auto& input : pass.inputs) {
                 const ShaderParam* param = program.findParam(input.path);
@@ -115,7 +154,26 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                 const bool isField = field != nullptr;
                 const std::string quoted = "input \"" + input.path + "\"";
 
-                if (isTexture) {
+                const bool isRays = param && param->kind == ParamKind::Rays;
+                if (!input.objects.empty() && !isRays && (param || isField))
+                    throw std::runtime_error(quoted + " is a " + (isField ? field->typeName() : param->typeName) +
+                                             "; meshes can only be given to a RaytracingAccelerationStructure");
+
+                if (isRays) {
+                    std::vector<const RayObject*> objects;
+                    for (auto& object : input.objects) objects.push_back(&object);
+                    RayObject named;
+                    std::string other;
+                    if (objects.empty()) {
+                        if (!parsePassMesh(input.text, other))
+                            throw std::runtime_error(quoted + " is what rays can hit; give it \"@mesh\" (the mesh "
+                                                     "of the pass itself), \"<pass>.mesh\", { \"mesh\": ... } "
+                                                     "for a mesh of its own, or a list of those");
+                        named.from = input.text;
+                        objects.push_back(&named);
+                    }
+                    placeRays(input.path, objects);
+                } else if (isTexture) {
                     if (!input.isTexture())
                         throw std::runtime_error(quoted + " is a texture; give it a texture name (white, black, "
                                                  "checker, uv), an image file, a colour (\"#rrggbb\"), a "
@@ -200,6 +258,16 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                         say("note    %s (%s) has no input and stays zero", f.path.c_str(), f.typeName().c_str());
                 if ((p.kind == ParamKind::Texture || p.kind == ParamKind::CombinedTexture) && !bound.count(p.name))
                     say("note    texture %s has no input and is white", p.name.c_str());
+                if (p.kind == ParamKind::Rays && !bound.count(p.name)) {
+                    if (program.compute())
+                        throw std::runtime_error("\"" + p.name + "\" has no input, and a compute shader has no "
+                                                 "mesh for its rays to hit; list some under \"inputs\": \"" +
+                                                 p.name + "\": [{ \"mesh\": \"sphere\" }]");
+                    RayObject own;
+                    own.from = "@mesh";
+                    placeRays(p.name, {&own});
+                    say("note    %s has no input, so its rays can hit the pass's own mesh", p.name.c_str());
+                }
             }
             if (program.compute()) {
                 bool writes = false;
@@ -320,11 +388,19 @@ std::string Session::render(uint32_t frame, const std::function<void(VkCommandBu
             state.renderer->setUniform(source.path, values);
             state.info.uniforms[source.path] = values;
         }
+        for (auto& rays : state.rays) {
+            std::vector<Mat4> places;
+            for (const Placed* placed : rays.objects) places.push_back(modelMatrix(*placed, time));
+            rays.scene->place(places);
+        }
         renderers.push_back(state.renderer.get());
     }
 
     // The whole frame in one submit: every pass, then what is wanted of them.
     gpu_->submit([&](VkCommandBuffer cmd) {
+        // What has moved is put where it is now before anything traces rays.
+        for (auto& state : passes)
+            for (auto& rays : state.rays) rays.scene->build(cmd);
         timer_->begin(cmd);
         for (auto& state : passes) {
             state.renderer->draw(cmd);

@@ -147,7 +147,7 @@ void perAxis(Object& o, const char* key, T* out, uint32_t axes, const std::strin
 
 // "mesh": a shape or a file by name, or a shape with what to make it with:
 //   { "shape": "plane", "size": [8, 8], "segments": 200, "uvScale": 4 }
-void readMesh(const json& v, Object& o, Pass& p, const std::string& directory, const std::string& where) {
+void readMesh(const json& v, Object& o, Placed& p, const std::string& directory, const std::string& where) {
     p.shape = {};
     p.meshFile.clear();
     if (v.is_string()) {
@@ -206,6 +206,23 @@ void readMesh(const json& v, Object& o, Pass& p, const std::string& directory, c
     p.mesh = shape.describe();
 }
 
+// Reads "model": where the mesh is put.
+void readModel(Object& o, Placed& p, const std::string& where) {
+    if (auto* model = o.get("model")) {
+        Object m(*model, where + ": model");
+        m.numbers("position", p.model.position);
+        m.numbers("rotate", p.model.rotate);
+        m.number("rotateY", p.model.rotateY);
+        m.number("spinY", p.model.spinY);
+        m.number("scale", p.model.scale);
+        if (auto* fit = m.get("fit")) {
+            if (!fit->is_boolean()) m.fail("fit", "must be true or false");
+            p.model.fit = fit->get<bool>();
+        }
+        m.finish();
+    }
+}
+
 // Reads the settings a pass can have. Only keys that are present change `p`,
 // so the same function reads the project-wide defaults and each pass on top.
 void readPass(Object& o, Pass& p, const std::string& directory, const std::string& where) {
@@ -253,19 +270,7 @@ void readPass(Object& o, Pass& p, const std::string& directory, const std::strin
         c.number("far", p.camera.farPlane);
         c.finish();
     }
-    if (auto* model = o.get("model")) {
-        Object m(*model, where + ": model");
-        m.numbers("position", p.model.position);
-        m.numbers("rotate", p.model.rotate);
-        m.number("rotateY", p.model.rotateY);
-        m.number("spinY", p.model.spinY);
-        m.number("scale", p.model.scale);
-        if (auto* fit = m.get("fit")) {
-            if (!fit->is_boolean()) m.fail("fit", "must be true or false");
-            p.model.fit = fit->get<bool>();
-        }
-        m.finish();
-    }
+    readModel(o, p, where);
 
     if (auto* vertex = o.get("vertex")) {
         if (!vertex->is_object()) o.fail("vertex", "must be an object");
@@ -289,7 +294,35 @@ void readPass(Object& o, Pass& p, const std::string& directory, const std::strin
                 if (text.rfind('#', 0) == 0) b.colour = readColour(value, where), b.isColour = true;
                 else b.text = text;
             };
-            if (v.is_string() && v.get_ref<const std::string&>().rfind('=', 0) != 0) {
+            // What rays can hit: a mesh, or a list of them.
+            auto rayObject = [&](const json& value, const std::string& where) {
+                RayObject object;
+                if (value.is_string()) {
+                    object.from = value.get<std::string>();
+                    std::string pass;
+                    if (!parsePassMesh(object.from, pass))
+                        throw std::runtime_error(where + ": \"" + object.from + "\" is no mesh; write \"@mesh\" for "
+                                                 "the mesh of the pass itself, \"<pass>.mesh\" for that of "
+                                                 "another, or { \"mesh\": ... } for one of its own");
+                } else {
+                    Object placed(value, where);
+                    const json* mesh = placed.get("mesh");
+                    if (!mesh) throw std::runtime_error(where + ": \"mesh\" is required");
+                    readMesh(*mesh, placed, object.own, directory, where);
+                    readModel(placed, object.own, where);
+                    placed.finish();
+                }
+                b.objects.push_back(std::move(object));
+            };
+            bool list = v.is_array() && !v.empty();
+            if (list)
+                for (auto& item : v)
+                    list = list && (item.is_object() || (item.is_string() && item.get_ref<const std::string&>().rfind('=', 0) != 0));
+            if (list) {
+                for (size_t i = 0; i < v.size(); i++) rayObject(v[i], at + ": object " + std::to_string(i));
+            } else if (v.is_object() && v.contains("mesh")) {
+                rayObject(v, at);
+            } else if (v.is_string() && v.get_ref<const std::string&>().rfind('=', 0) != 0) {
                 name(v, at);
             } else if (v.is_object()) {
                 Object t(v, at);
@@ -401,7 +434,7 @@ bool parsePassOutput(const std::string& text, std::string& pass, bool& depth) {
 const std::vector<std::string>& builtinNames() {
     static const std::vector<std::string> names = {
         "time", "deltaTime", "frame", "resolution", "model", "view", "proj", "viewProj",
-        "modelViewProj", "cameraPosition"};
+        "modelViewProj", "invViewProj", "cameraPosition"};
     return names;
 }
 
@@ -414,10 +447,7 @@ std::vector<double> builtinValue(const Pass& p, const FrameTime& t, const std::s
     Vec3 eye = cameraPosition(p);
     if (name == "cameraPosition") return {eye.x, eye.y, eye.z};
 
-    const Model& m = p.model;
-    Mat4 model = translation({m.position[0], m.position[1], m.position[2]}) *
-                 rotationY((m.rotateY + m.spinY * t.time) * kDegrees) * rotationZ(m.rotate[2] * kDegrees) *
-                 rotationY(m.rotate[1] * kDegrees) * rotationX(m.rotate[0] * kDegrees) * scaling(m.scale);
+    Mat4 model = modelMatrix(p, t);
     Mat4 view = lookAt(eye, {p.camera.target[0], p.camera.target[1], p.camera.target[2]}, {0, 1, 0});
     Mat4 proj = perspective(p.camera.fov * kDegrees, (float)p.render.width / (float)p.render.height,
                             p.camera.nearPlane, p.camera.farPlane);
@@ -427,6 +457,7 @@ std::vector<double> builtinValue(const Pass& p, const FrameTime& t, const std::s
     else if (name == "proj") append(out, proj);
     else if (name == "viewProj") append(out, proj * view);
     else if (name == "modelViewProj") append(out, proj * view * model);
+    else if (name == "invViewProj") append(out, inverse(proj * view));
     else {
         std::string known;
         for (auto& n : builtinNames()) known += (known.empty() ? "@" : ", @") + n;
@@ -435,10 +466,10 @@ std::vector<double> builtinValue(const Pass& p, const FrameTime& t, const std::s
     return out;
 }
 
-MeshData loadPassMesh(const Pass& pass) {
-    if (pass.meshFile.empty()) return makeMesh(pass.shape);
-    MeshData mesh = loadMesh(pass.meshFile);
-    if (pass.model.fit) {
+MeshData loadPassMesh(const Placed& placed) {
+    if (placed.meshFile.empty()) return makeMesh(placed.shape);
+    MeshData mesh = loadMesh(placed.meshFile);
+    if (placed.model.fit) {
         float scale = fitToUnitSphere(mesh);
         char text[160];
         snprintf(text, sizeof text, "centred and scaled by %.4g to fit the view; set \"fit\": false "
@@ -446,6 +477,22 @@ MeshData loadPassMesh(const Pass& pass) {
         mesh.notes.push_back(text);
     }
     return mesh;
+}
+
+Mat4 modelMatrix(const Placed& placed, const FrameTime& t) {
+    const Model& m = placed.model;
+    return translation({m.position[0], m.position[1], m.position[2]}) *
+           rotationY((m.rotateY + m.spinY * t.time) * kDegrees) * rotationZ(m.rotate[2] * kDegrees) *
+           rotationY(m.rotate[1] * kDegrees) * rotationX(m.rotate[0] * kDegrees) * scaling(m.scale);
+}
+
+bool parsePassMesh(const std::string& text, std::string& pass) {
+    pass.clear();
+    if (text == "@mesh") return true;
+    const std::string ending = ".mesh";
+    if (text.size() <= ending.size() || text.compare(text.size() - ending.size(), ending.size(), ending)) return false;
+    pass = text.substr(0, text.size() - ending.size());
+    return true;
 }
 
 double srgbToLinear(double v) {
@@ -489,6 +536,11 @@ std::vector<double> HexColour::linear() const {
 }
 
 std::string InputBinding::describe() const {
+    if (!objects.empty()) {
+        std::string out;
+        for (auto& object : objects) out += (out.empty() ? "" : ", ") + object.describe();
+        return out;
+    }
     if (isColour) return colour.text();
     if (!gradient.empty()) {
         std::string out = "gradient";

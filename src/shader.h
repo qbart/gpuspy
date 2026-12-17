@@ -37,6 +37,7 @@ enum class ParamKind {
     Sampler,         // SamplerState
     CombinedTexture, // Sampler2D
     StorageImage,    // RWTexture2D of floats: what a compute shader writes its picture to
+    Rays,            // RaytracingAccelerationStructure: what the rays of a shader can hit
     Unsupported,
 };
 
@@ -99,6 +100,8 @@ struct ShaderProgram {
     std::vector<uint32_t> computeSpirv; // set instead of the two above for a compute shader
     uint32_t threads[3] = {1, 1, 1};    // its [numthreads]
     bool compute() const { return !computeSpirv.empty(); }
+    bool rayQuery = false;      // some stage traces rays
+    bool positionFetch = false; // and asks for the corners of the triangles they hit
     std::vector<ShaderParam> params;
     std::vector<VertexInput> vertexInputs;
     std::vector<Watch> watches;

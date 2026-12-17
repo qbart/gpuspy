@@ -189,6 +189,55 @@ Gpu::Gpu(const GpuOptions& options) {
     f2.features.geometryShader = geometry;
     f2.pNext = &f13;
 
+    // Ray queries: acceleration structures, which are built from buffers
+    // given by their addresses, and the rays a shader traces through them.
+    uint32_t extensionCount = 0;
+    vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, nullptr);
+    std::vector<VkExtensionProperties> deviceHas(extensionCount);
+    vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, deviceHas.data());
+    auto hasExtension = [&](const char* name) {
+        for (auto& extension : deviceHas)
+            if (!strcmp(extension.extensionName, name)) return true;
+        return false;
+    };
+    VkPhysicalDeviceVulkan12Features has12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR hasStructures{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR hasQueries{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR hasFetch{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR};
+    const bool rayExtensions = hasExtension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+                               hasExtension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+                               hasExtension(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    const bool fetchExtension = hasExtension(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME);
+    if (rayExtensions) {
+        VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        ask.pNext = &has12;
+        has12.pNext = &hasStructures;
+        hasStructures.pNext = &hasQueries;
+        if (fetchExtension) hasQueries.pNext = &hasFetch;
+        vkGetPhysicalDeviceFeatures2(physical, &ask);
+    }
+    rayQuery = rayExtensions && has12.bufferDeviceAddress && hasStructures.accelerationStructure &&
+               hasQueries.rayQuery;
+    positionFetch = rayQuery && fetchExtension && hasFetch.rayTracingPositionFetch;
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR structures{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR queries{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR fetch{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR};
+    if (rayQuery) {
+        f12.bufferDeviceAddress = VK_TRUE;
+        structures.accelerationStructure = VK_TRUE;
+        queries.rayQuery = VK_TRUE;
+        fetch.rayTracingPositionFetch = VK_TRUE;
+        f11.pNext = &f12;
+        f12.pNext = &structures;
+        structures.pNext = &queries;
+        if (positionFetch) queries.pNext = &fetch;
+    }
+
     VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     deviceInfo.pNext = &f2;
     deviceInfo.queueCreateInfoCount = 1;
@@ -196,6 +245,12 @@ Gpu::Gpu(const GpuOptions& options) {
     std::vector<const char*> deviceExtensions;
     if (options.canPresent) deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (portabilitySubset) deviceExtensions.push_back(kPortabilitySubset);
+    if (rayQuery) {
+        deviceExtensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+        deviceExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        deviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    }
+    if (positionFetch) deviceExtensions.push_back(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME);
     deviceInfo.enabledExtensionCount = (uint32_t)deviceExtensions.size();
     deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
     check(vkCreateDevice(physical, &deviceInfo, nullptr, &device), "creating the Vulkan device");
@@ -231,6 +286,19 @@ uint32_t Gpu::memoryType(uint32_t typeBits, VkMemoryPropertyFlags flags) {
     throw GpuError("no suitable memory type");
 }
 
+// Gives a buffer its memory. One that is used by its address needs memory
+// that was asked for with that in mind.
+void Gpu::allocate(Buffer& b, VkBufferUsageFlags usage, uint32_t memoryType, VkDeviceSize size) {
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = size;
+    alloc.memoryTypeIndex = memoryType;
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) alloc.pNext = &flags;
+    check(vkAllocateMemory(device, &alloc, nullptr, &b.memory), "allocating buffer memory");
+    check(vkBindBufferMemory(device, b.buffer, b.memory, 0), "binding buffer memory");
+}
+
 Buffer Gpu::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readBack) {
     Buffer b;
     b.size = size;
@@ -241,11 +309,10 @@ Buffer Gpu::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readB
 
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(device, b.buffer, &req);
-    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    alloc.allocationSize = req.size;
     const VkMemoryPropertyFlags mappable =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     bool chosen = false;
+    uint32_t type = 0;
     if (readBack) {
         // Not every device has a cached type that is also coherent; without one
         // the plain mappable type still works, only slower.
@@ -254,16 +321,34 @@ Buffer Gpu::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readB
         const VkMemoryPropertyFlags cached = mappable | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         for (uint32_t i = 0; i < memory.memoryTypeCount && !chosen; i++)
             if ((req.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & cached) == cached) {
-                alloc.memoryTypeIndex = i;
+                type = i;
                 chosen = true;
             }
     }
-    if (!chosen) alloc.memoryTypeIndex = memoryType(req.memoryTypeBits, mappable);
-    check(vkAllocateMemory(device, &alloc, nullptr, &b.memory), "allocating buffer memory");
-    check(vkBindBufferMemory(device, b.buffer, b.memory, 0), "binding buffer memory");
+    if (!chosen) type = memoryType(req.memoryTypeBits, mappable);
+    allocate(b, usage, type, req.size);
     check(vkMapMemory(device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped), "mapping a buffer");
     memset(b.mapped, 0, size);
     return b;
+}
+
+Buffer Gpu::createDeviceBuffer(VkDeviceSize size, VkBufferUsageFlags usage) {
+    Buffer b;
+    b.size = size;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = size;
+    info.usage = usage;
+    check(vkCreateBuffer(device, &info, nullptr, &b.buffer), "creating a buffer");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, b.buffer, &req);
+    allocate(b, usage, memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), req.size);
+    return b;
+}
+
+VkDeviceAddress Gpu::address(const Buffer& buffer) {
+    VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    info.buffer = buffer.buffer;
+    return vkGetBufferDeviceAddress(device, &info);
 }
 
 Image Gpu::createImage(uint32_t width, uint32_t height, uint32_t layers, VkFormat format,

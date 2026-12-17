@@ -1,0 +1,35 @@
+// Rays traced in a fragment shader: see rays.slang.
+//   gpuspy view examples/rays/rays.json
+// It needs a device with ray queries (VK_KHR_ray_query) and, for the normals,
+// VK_KHR_ray_tracing_position_fetch.
+{
+  "shader": "rays.slang",
+  "size": [768, 512],
+  "frames": 240,
+
+  // Nothing of the scene is drawn as triangles; the shader runs for every
+  // pixel and looks for itself.
+  "mesh": "fullscreen",
+
+  "camera": { "target": [0, 0.7, 0], "distance": 7.5, "yaw": 28, "pitch": 16, "fov": 40 },
+
+  "inputs": {
+    "camera.invViewProj": "@invViewProj",
+    "camera.position": "@cameraPosition",
+
+    "look.lightDirection": [0.5, 0.8, 0.35],
+    "look.mirror": 0.2,
+    "look.skyTop": "#2f63c4",
+    "look.skyHorizon": "#b4c8e4",
+
+    // What the rays can hit. A hit tells the shader which one by its place
+    // in this list: 0 for the ground, 3 for the cube.
+    "world": [
+      { "mesh": { "shape": "plane", "size": 40 } },
+      { "mesh": { "shape": "sphere", "radius": 1, "segments": 160 }, "model": { "position": [-1.4, 1, -0.4] } },
+      { "mesh": { "shape": "sphere", "radius": 0.45, "segments": 96 }, "model": { "position": [0.3, 0.45, 1.5] } },
+      { "mesh": { "shape": "cube", "size": 1.4 },
+        "model": { "position": [1.7, 0.7, -0.2], "rotateY": 20, "spinY": 40 } }
+    ]
+  }
+}

@@ -80,6 +80,36 @@ inline Mat4 rotationY(float radians) {
     return r;
 }
 
+// The inverse of a matrix, by Gauss-Jordan elimination with pivoting. A
+// matrix that has none comes back as the identity.
+inline Mat4 inverse(const Mat4& in) {
+    double a[4][8];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 8; c++) a[r][c] = c < 4 ? in.m[r][c] : (c - 4 == r ? 1.0 : 0.0);
+    for (int col = 0; col < 4; col++) {
+        int pivot = col;
+        for (int r = col + 1; r < 4; r++)
+            if (std::fabs(a[r][col]) > std::fabs(a[pivot][col])) pivot = r;
+        if (std::fabs(a[pivot][col]) < 1e-20) return {};
+        for (int c = 0; c < 8; c++) {
+            double t = a[col][c];
+            a[col][c] = a[pivot][c];
+            a[pivot][c] = t;
+        }
+        const double scale = 1.0 / a[col][col];
+        for (int c = 0; c < 8; c++) a[col][c] *= scale;
+        for (int r = 0; r < 4; r++) {
+            if (r == col) continue;
+            const double f = a[r][col];
+            for (int c = 0; c < 8; c++) a[r][c] -= f * a[col][c];
+        }
+    }
+    Mat4 out;
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) out.m[r][c] = (float)a[r][c + 4];
+    return out;
+}
+
 // Right-handed view matrix: the camera looks down -Z in view space.
 inline Mat4 lookAt(Vec3 eye, Vec3 target, Vec3 up) {
     Vec3 f = normalize(target - eye);

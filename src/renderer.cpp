@@ -138,14 +138,21 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
             if (p.kind == ParamKind::Unsupported || (p.kind == ParamKind::StorageImage && !compute))
                 throw GpuError("shader parameter '" + p.name + "' of type '" + p.typeName +
                                "' is not supported yet (supported: ConstantBuffer, push constants, "
-                               "Texture2D, Sampler2D, SamplerState, and in a compute shader one "
-                               "RWTexture2D of floats)");
+                               "Texture2D, Sampler2D, SamplerState, RaytracingAccelerationStructure, and "
+                               "in a compute shader one RWTexture2D of floats)");
+            if (p.kind == ParamKind::Rays) unplaced_.insert(p.name);
             if (p.kind != ParamKind::StorageImage) continue;
             if (output)
                 throw GpuError("the compute shader has two images to write to, '" + output->name + "' and '" +
                                p.name + "'; a pass has one output for now");
             output = &p;
         }
+        if ((program_.rayQuery || !unplaced_.empty()) && !gpu_.rayQuery)
+            throw GpuError("the shader traces rays, and this device (" + gpu_.deviceName +
+                           ") has no acceleration structures or no ray queries");
+        if (program_.positionFetch && !gpu_.positionFetch)
+            throw GpuError("the shader asks for the corners of the triangle a ray hit, and this device (" +
+                           gpu_.deviceName + ") cannot tell (VK_KHR_ray_tracing_position_fetch)");
         if (output) {
             // The image has the format the shader names. A shader that names
             // none takes what the pass asks for, sRGB excepted: that cannot
@@ -225,6 +232,9 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                 break;
             case ParamKind::StorageImage:
                 addBinding(p.set, p.binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+                break;
+            case ParamKind::Rays:
+                addBinding(p.set, p.binding, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
                 break;
             default:
                 break;
@@ -334,6 +344,9 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                 write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
                 write.pImageInfo = &imageInfo;
                 vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
+            } else if (p.kind == ParamKind::Rays) {
+                // Nothing stands in for what rays can hit: setRays() has to
+                // be called before the first draw().
             } else {
                 writeTextureDescriptor(p, whiteTexture_.view, Wrap::Repeat);
             }
@@ -590,6 +603,24 @@ void Renderer::writeSamplerDescriptor(const ShaderParam& param, Wrap wrap) {
     vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
 }
 
+void Renderer::setRays(const std::string& name, VkAccelerationStructureKHR structure) {
+    const ShaderParam* param = program_.findParam(name);
+    if (!param || param->kind != ParamKind::Rays)
+        throw std::runtime_error("'" + name + "' is not a RaytracingAccelerationStructure of the shader");
+    VkWriteDescriptorSetAccelerationStructureKHR structures{
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+    structures.accelerationStructureCount = 1;
+    structures.pAccelerationStructures = &structure;
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.pNext = &structures;
+    write.dstSet = sets_[param->set];
+    write.dstBinding = param->binding;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
+    unplaced_.erase(name);
+}
+
 void Renderer::setSampler(const std::string& name, Wrap wrap) {
     const ShaderParam* param = program_.findParam(name);
     if (!param || param->kind != ParamKind::Sampler)
@@ -735,6 +766,8 @@ void Renderer::drawCompute(VkCommandBuffer cmd) {
 }
 
 void Renderer::draw(VkCommandBuffer cmd) {
+    if (!unplaced_.empty())
+        throw std::runtime_error("'" + *unplaced_.begin() + "' was not told what its rays can hit");
     if (program_.compute()) {
         drawCompute(cmd);
         return;

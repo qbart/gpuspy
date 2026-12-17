@@ -118,6 +118,15 @@ Build build(slang::IGlobalSession* global, const std::string& path, const std::s
     desc.preprocessorMacroCount = (SlangInt)macroDescs.size();
     desc.defaultMatrixLayoutMode =
         options.columnMajor ? SLANG_MATRIX_LAYOUT_COLUMN_MAJOR : SLANG_MATRIX_LAYOUT_ROW_MAJOR;
+    // A shader that uses what is beyond plain SPIR-V 1.5 (ray queries, mesh
+    // shaders) gets it, and Slang warns that it did (41012). Whether the
+    // device can run it is checked when the pass is set up.
+    slang::CompilerOptionEntry quiet;
+    quiet.name = slang::CompilerOptionName::DisableWarning;
+    quiet.value.kind = slang::CompilerOptionValueKind::String;
+    quiet.value.stringValue0 = "41012";
+    desc.compilerOptionEntries = &quiet;
+    desc.compilerOptionEntryCount = 1;
     if (SLANG_FAILED(global->createSession(desc, b.session.writeRef())))
         throw CompileError("could not create a Slang session");
 
@@ -296,6 +305,18 @@ void collectVertexInputs(slang::VariableLayoutReflection* var, uint32_t base,
 // entry points cannot be given more outputs from inside, so gpuspy writes an
 // entry point around each: the vertex one adds the outputs, the fragment one
 // writes what arrives to the watch images and then runs the shader's own.
+
+// Whether a SPIR-V module declares a capability.
+bool hasCapability(const std::vector<uint32_t>& code, uint32_t capability) {
+    const uint32_t opCapability = 17;
+    for (size_t i = 5; i < code.size();) {
+        const uint32_t op = code[i] & 0xffff, words = code[i] >> 16;
+        if (words == 0 || i + words > code.size()) break;
+        if (op == opCapability && words == 2 && code[i + 1] == capability) return true;
+        i += words;
+    }
+    return false;
+}
 
 // The 32-bit constants of a SPIR-V module.
 std::vector<uint32_t> constantsOf(const std::vector<uint32_t>& code) {
@@ -808,6 +829,12 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
         }
     }
 
+    for (auto* code : {&out.vertexSpirv, &out.hullSpirv, &out.domainSpirv, &out.fragmentSpirv, &out.computeSpirv}) {
+        const uint32_t rayQuery = 4472, rayQueryPositionFetch = 5391;
+        out.rayQuery = out.rayQuery || hasCapability(*code, rayQuery);
+        out.positionFetch = out.positionFetch || hasCapability(*code, rayQueryPositionFetch);
+    }
+
     using Kind = slang::TypeReflection::Kind;
     using Category = slang::ParameterCategory;
     for (unsigned i = 0; i < b.layout->getParameterCount(); i++) {
@@ -837,7 +864,9 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
             SlangResourceShape shape = type->getResourceShape();
             bool plain2D = (shape & ~SLANG_TEXTURE_COMBINED_FLAG) == SLANG_TEXTURE_2D;
             bool readOnly = type->getResourceAccess() == SLANG_RESOURCE_ACCESS_READ;
-            if (plain2D && readOnly) {
+            if (shape == SLANG_ACCELERATION_STRUCTURE) {
+                param.kind = ParamKind::Rays;
+            } else if (plain2D && readOnly) {
                 param.kind = (shape & SLANG_TEXTURE_COMBINED_FLAG) ? ParamKind::CombinedTexture
                                                                    : ParamKind::Texture;
             } else if (shape == SLANG_TEXTURE_2D && type->getResourceAccess() == SLANG_RESOURCE_ACCESS_READ_WRITE &&

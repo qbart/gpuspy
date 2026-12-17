@@ -83,6 +83,7 @@ const char* kindLabel(ParamKind kind) {
     case ParamKind::Sampler: return "SamplerState";
     case ParamKind::CombinedTexture: return "Sampler2D";
     case ParamKind::StorageImage: return "RWTexture2D";
+    case ParamKind::Rays: return "RaytracingAccelerationStructure";
     default: return "unsupported";
     }
 }
@@ -250,7 +251,9 @@ void describe(const ShaderProgram& program, bool gridShown = false) {
         printf("  %-30s %-12s set %u binding %u%s\n", p.name.c_str(),
                p.kind == ParamKind::Unsupported ? ("unsupported: " + p.typeName).c_str() : kindLabel(p.kind),
                p.set, p.binding,
-               p.kind == ParamKind::StorageImage ? "   (the pass's picture; takes no input)" : "");
+               p.kind == ParamKind::StorageImage ? "   (the pass's picture; takes no input)"
+               : p.kind == ParamKind::Rays       ? "   (what rays can hit)"
+                                                 : "");
         any = true;
     }
     if (!any) printf("  (none)\n");
@@ -308,7 +311,9 @@ int inspect(const std::string& path) {
     printf("\nbuilt-in textures: white black checker uv\n");
     printf("also:   a formula for a value (\"=sin(time * 2)\"), a colour for a value or a texture\n"
            "        (\"#ff8800\"), a gradient for a texture ({ \"gradient\": [\"#000000\", \"#ffffff\"] }),\n"
-           "        \"repeat\" or \"clamp\" for a SamplerState\n");
+           "        \"repeat\" or \"clamp\" for a SamplerState\n"
+           "        what rays can hit, for a RaytracingAccelerationStructure: \"@mesh\" (the pass's own),\n"
+           "        \"<pass>.mesh\", { \"mesh\": ..., \"model\": { ... } } or a list of those\n");
     if (passList)
         printf("from other passes: <pass>.color and <pass>.depth as textures (passes listed above "
                "only), @<pass>.viewProj and the like as values\n");

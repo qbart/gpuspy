@@ -4,6 +4,7 @@
 #pragma once
 #include "formula.h"
 #include "renderer.h"
+#include "vecmath.h"
 
 #include <string>
 #include <vector>
@@ -28,10 +29,39 @@ bool parseHexColour(const std::string& text, HexColour& out);
 double srgbToLinear(double v);
 double linearToSrgb(double v);
 
+// Where the mesh is put: scaled, turned by `rotate`, then about the vertical
+// by `rotateY` and `spinY`, then moved to `position`.
+struct Model {
+    float position[3] = {0, 0, 0};
+    float rotate[3] = {0, 0, 0}; // degrees about x, then y, then z
+    float rotateY = 0;           // degrees
+    float spinY = 0;             // degrees per second
+    float scale = 1;
+    bool fit = true;   // mesh files only: centre the mesh and scale it to radius 1
+};
+
+// A mesh and where it is put.
+struct Placed {
+    std::string mesh = "sphere"; // what the mesh is called in messages: the built-in shape
+                                 // with what was set about it, or the file as written
+    MeshShape shape;             // the built-in shape, when the mesh is no file
+    std::string meshFile;        // resolved path when the mesh is a file, else empty
+    Model model;
+};
+
+// One of the things the rays of a shader can hit.
+struct RayObject {
+    std::string from; // "@mesh": the mesh of the pass itself, where its model puts it;
+                      // "<pass>.mesh": that of another pass; empty: `own`
+    Placed own;       // a mesh that is there for the rays alone
+    std::string describe() const { return from.empty() ? own.mesh : from; }
+};
+
 // What a project file gives one shader input. One of:
 //   numbers   a constant, some of its components possibly formulas
 //   colour    "#rrggbb": a value, or a texture of that one colour
 //   gradient  a texture that runs through the colours from left to right
+//   objects   what rays can hit, for a RaytracingAccelerationStructure
 //   text      everything else, see below
 struct InputBinding {
     std::string path;            // shader input, e.g. "camera.viewProj" or "albedoMap"
@@ -44,6 +74,7 @@ struct InputBinding {
     bool isColour = false;
     HexColour colour;
     std::vector<HexColour> gradient;
+    std::vector<RayObject> objects;
     bool srgb = true;              // textures: the image holds sRGB colours
     Wrap wrap = Wrap::Repeat;      // textures: what sampling outside 0..1 gives
     bool wrapGiven = false;        // the project file says so itself
@@ -61,29 +92,13 @@ struct Camera {
     float nearPlane = 0.1f, farPlane = 100;
 };
 
-// Where the mesh is put: scaled, turned by `rotate`, then about the vertical
-// by `rotateY` and `spinY`, then moved to `position`.
-struct Model {
-    float position[3] = {0, 0, 0};
-    float rotate[3] = {0, 0, 0}; // degrees about x, then y, then z
-    float rotateY = 0;           // degrees
-    float spinY = 0;             // degrees per second
-    float scale = 1;
-    bool fit = true;   // mesh files only: centre the mesh and scale it to radius 1
-};
-
 // One draw of one shader on one mesh into its own colour and depth target.
-struct Pass {
+struct Pass : Placed {
     std::string name = "main";
     std::string shader;          // resolved path
-    std::string mesh = "sphere"; // what the mesh is called in messages: the built-in shape
-                                 // with what was set about it, or the file as written
-    MeshShape shape;             // the built-in shape, when the mesh is no file
-    std::string meshFile;        // resolved path when the mesh is a file, else empty
     bool columnMajor = false;
     RenderSettings render;
     Camera camera;
-    Model model;
     std::vector<InputBinding> inputs;
 };
 
@@ -115,9 +130,17 @@ const std::vector<std::string>& builtinNames();
 // Throws for an unknown name.
 std::vector<double> builtinValue(const Pass& pass, const FrameTime& time, const std::string& name);
 
-// The pass's mesh: a built-in one, or its mesh file, fitted to the view
-// unless model.fit is false. What was done to it is added to the mesh's notes.
-MeshData loadPassMesh(const Pass& pass);
+// The mesh of a pass, or one placed for rays: a built-in one, or its mesh
+// file, fitted to the view unless model.fit is false. What was done to it is
+// added to the mesh's notes.
+MeshData loadPassMesh(const Placed& placed);
+
+// Where a mesh is at a time: its model matrix.
+Mat4 modelMatrix(const Placed& placed, const FrameTime& time);
+
+// Splits "@mesh" / "<pass>.mesh" into the pass name, which is empty for the
+// pass itself. Returns false for anything else.
+bool parsePassMesh(const std::string& text, std::string& pass);
 
 // Splits "<pass>.color" / "<pass>.depth" into the pass name and the output.
 // Returns false for anything else.

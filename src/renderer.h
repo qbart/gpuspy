@@ -7,6 +7,7 @@
 #include "shader.h"
 
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -84,6 +85,10 @@ public:
     // depthTarget() of a renderer that runs earlier in the frame. That
     // renderer has to outlive this one's use of it.
     void setTexture(const std::string& name, const Image& image, Wrap wrap = Wrap::Repeat);
+    // Says what the rays traced through a RaytracingAccelerationStructure can
+    // hit. Every one the shader has needs this before the first draw(), and
+    // the structure has to outlive the renderer's use of it.
+    void setRays(const std::string& name, VkAccelerationStructureKHR structure);
     // Chooses how a SamplerState wraps. Every sampler filters linearly.
     void setSampler(const std::string& name, Wrap wrap);
 
@@ -172,6 +177,7 @@ private:
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkShaderModule vertexModule_ = VK_NULL_HANDLE, fragmentModule_ = VK_NULL_HANDLE;
     VkShaderModule hullModule_ = VK_NULL_HANDLE, domainModule_ = VK_NULL_HANDLE; // with tessellation
+    std::set<std::string> unplaced_; // acceleration structures setRays() was not called for yet
     VkShaderModule fragmentEarlyModule_ = VK_NULL_HANDLE;
     VkShaderModule computeModule_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;        // the only pipeline, or the watch pass

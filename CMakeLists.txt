@@ -37,6 +37,7 @@ add_library(gpuspy_core STATIC
     src/shader.cpp
     src/gpu.cpp
     src/renderer.cpp
+    src/rays.cpp
     src/mesh.cpp
     src/mesh_file.cpp
     src/formula.cpp

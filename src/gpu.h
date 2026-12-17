@@ -64,6 +64,8 @@ public:
     bool wireframe = false;            // triangles can be drawn as their edges
     bool tessellation = false;         // hull and domain shaders
     bool geometry = false;             // geometry shaders
+    bool rayQuery = false;             // acceleration structures, and rays traced inside a shader
+    bool positionFetch = false;        // a ray can ask for the corners of the triangle it hit
     bool validationEnabled = false;
     uint32_t validationErrors = 0; // messages of severity "error" seen so far
 
@@ -72,6 +74,10 @@ public:
     // Host-visible memory without that flag is write-combined on some drivers
     // (NVIDIA), where reading it back takes tens of milliseconds per megabyte.
     Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readBack = false);
+    // A buffer only the GPU touches; it is not mapped.
+    Buffer createDeviceBuffer(VkDeviceSize size, VkBufferUsageFlags usage);
+    // Where a buffer made with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT is.
+    VkDeviceAddress address(const Buffer& buffer);
     // `arrayView` makes the view a 2D array even when there is one layer.
     Image createImage(uint32_t width, uint32_t height, uint32_t layers, VkFormat format,
                       VkImageUsageFlags usage, VkImageAspectFlags aspect, bool arrayView);
@@ -89,6 +95,7 @@ private:
     VkCommandBuffer beginCommands();
     void endCommands(VkCommandBuffer cmd);
     uint32_t memoryType(uint32_t typeBits, VkMemoryPropertyFlags flags);
+    void allocate(Buffer& buffer, VkBufferUsageFlags usage, uint32_t memoryType, VkDeviceSize size);
 
     VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;

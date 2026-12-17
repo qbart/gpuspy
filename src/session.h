@@ -6,6 +6,7 @@
 #include "gpu.h"
 #include "inspect.h"
 #include "project.h"
+#include "rays.h"
 #include "shader.h"
 
 #include <functional>
@@ -85,8 +86,16 @@ struct UniformSource {
     std::vector<double> values(const FrameTime& time, const Pass& pass) const;
 };
 
+// What the rays traced through one RaytracingAccelerationStructure can hit.
+struct SessionRays {
+    std::string path;                   // the shader's name for it
+    std::unique_ptr<RayScene> scene;
+    std::vector<const Placed*> objects; // where each mesh is, asked again every frame
+};
+
 struct SessionPass {
     const Pass* pass = nullptr;
+    std::vector<SessionRays> rays; // before the renderer, which has to go first
     std::unique_ptr<Renderer> renderer;
     std::vector<UniformSource> sources;
     std::map<std::string, std::string> textureNames;

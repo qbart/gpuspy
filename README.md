@@ -17,6 +17,9 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 - **Watch anything.** `WATCH(x)` works in vertex, domain, fragment and compute
   shaders and in the functions they call, on floats, ints, uints, bools and
   vectors of them.
+- **Tessellation and rays.** A hull and a domain shader between the vertex and
+  the fragment shader; rays traced inside a fragment or compute shader against
+  meshes the project file lists.
 - **A project is two text files.** A `.slang` shader and a `.json` file that
   says what to draw it on and where each input comes from: numbers, formulas,
   colours, textures, gradients, the output of another pass.
@@ -40,6 +43,7 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 - [Inputs](#inputs)
 - [Several passes](#several-passes)
 - [Tessellation](#tessellation)
+- [Ray queries](#ray-queries)
 - [Compute shaders](#compute-shaders)
 
 ## A look around
@@ -66,10 +70,15 @@ Each is a folder under [`examples/`](examples) with a project file to open:
 | ![mesh](docs/example-mesh.png) | ![pulse](docs/example-pulse.png) | ![passes](docs/example-passes.png) | ![inputs](docs/example-inputs.png) |
 | A lit, textured sphere: the place to start. | An animation with a `CAPTURE_IF`. | Two passes: a scene, then an outline from its colour and depth. | Formulas, hex colours and gradients as inputs. |
 
-| [vertex](examples/vertex) | [compute](examples/compute) | [water](examples/water) | [tessellation](examples/tessellation) |
-|:---:|:---:|:---:|:---:|
-| ![vertex](docs/example-vertex.png) | ![compute](docs/example-compute.png) | ![water](docs/example-water.png) | ![tessellation](docs/example-tessellation.png) |
-| Watches in the vertex shader. | A compute shader whose picture a second pass reads. | Waves on a plane of 300 by 300 segments, with a ripple texture. | A hull and a domain shader cut 128 triangles finer near the camera. |
+| [vertex](examples/vertex) | [compute](examples/compute) | [water](examples/water) |
+|:---:|:---:|:---:|
+| ![vertex](docs/example-vertex.png) | ![compute](docs/example-compute.png) | ![water](docs/example-water.png) |
+| Watches in the vertex shader. | A compute shader whose picture a second pass reads. | Waves on a plane of 300 by 300 segments, with a ripple texture. |
+
+| [tessellation](examples/tessellation) | [rays](examples/rays) |
+|:---:|:---:|
+| ![tessellation](docs/example-tessellation.png) | ![rays](docs/example-rays.png) |
+| A hull and a domain shader cut 128 triangles finer near the camera. | A fragment shader that traces rays: shadows and a mirror. |
 
 ## Build
 
@@ -293,7 +302,7 @@ value. `gpuspy inspect` lists the inputs a shader has.
 | Written as | What the shader gets |
 |---|---|
 | `0.5`, `[1.0, 0.95, 0.9, 1.0]` | Those numbers. A matrix is written row by row. |
-| `"@time"` | A value gpuspy computes every frame: `@time`, `@deltaTime`, `@frame`, `@resolution`, `@model`, `@view`, `@proj`, `@viewProj`, `@modelViewProj`, `@cameraPosition`. With several passes, `"@shadow.viewProj"` is that of the pass `shadow`. |
+| `"@time"` | A value gpuspy computes every frame: `@time`, `@deltaTime`, `@frame`, `@resolution`, `@model`, `@view`, `@proj`, `@viewProj`, `@modelViewProj`, `@invViewProj`, `@cameraPosition`. With several passes, `"@shadow.viewProj"` is that of the pass `shadow`. |
 | `"=sin(time * 2) * 0.5 + 0.5"` | A formula, worked out every frame. In a list, each component can be a number or a formula: `["=cos(time)", "=sin(time)", 0]`. |
 | `"#ff8800"`, `"#ff8800cc"` | A colour as an image editor shows it, for a `float3` or `float4`. The shader gets linear values, the alpha unchanged. |
 | `"checker"` | A built-in texture: `white`, `black`, `checker` or `uv`. |
@@ -301,6 +310,7 @@ value. `gpuspy inspect` lists the inputs a shader has.
 | `"#ff8800"` on a texture | A texture of that one colour. |
 | `{ "gradient": ["#000000", "#ff8800", "#ffffff"] }` | A texture 256 pixels wide that runs through the colours from left to right, evenly spaced. |
 | `"scene.color"`, `"scene.depth"` | What the pass `scene`, listed earlier, drew. |
+| `"@mesh"`, `[{ "mesh": "sphere" }, ...]` on a `RaytracingAccelerationStructure` | What rays can hit: see [Ray queries](#ray-queries). |
 | `"clamp"`, `"repeat"` on a `SamplerState` | How that sampler treats coordinates outside 0..1. It repeats unless told otherwise. |
 
 A formula can use `time` (seconds), `deltaTime`, `frame`, `width` and `height`
@@ -364,6 +374,58 @@ window to see the triangles.
   the domain shader gets the control points and the patch constants as
   inputs, so what the hull shader decided can be watched there.
 - The device has to support tessellation. MoltenVK on macOS is expected to.
+
+## Ray queries
+
+A fragment or compute shader can trace rays itself. It declares a
+`RaytracingAccelerationStructure` and the project file says what is in it: a
+list of meshes, each with a `"model"` that places it the way a pass's does
+(shortened from `examples/rays`):
+
+```json
+"inputs": {
+  "camera.invViewProj": "@invViewProj",
+  "camera.position": "@cameraPosition",
+  "world": [
+    { "mesh": { "shape": "plane", "size": 40 } },
+    { "mesh": { "shape": "sphere", "radius": 1 }, "model": { "position": [-1.4, 1, -0.4] } },
+    { "mesh": { "shape": "cube", "size": 1.4 },
+      "model": { "position": [1.7, 0.7, -0.2], "rotateY": 20, "spinY": 40 } }
+  ]
+}
+```
+
+```slang
+RaytracingAccelerationStructure world;
+
+RayQuery<RAY_FLAG_NONE> query;
+query.TraceRayInline(world, RAY_FLAG_NONE, 0xff, ray);
+while (query.Proceed()) {}
+if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+    float distance = query.CommittedRayT();
+    uint  object   = query.CommittedInstanceIndex(); // its place in the list
+    WATCH(distance);
+}
+```
+
+![The rays example in the window: two spheres and a cube on a mirroring checkered ground, with the watches of the fragment shader](docs/window-rays.png)
+
+- An entry of the list is a mesh of its own (`{ "mesh": ..., "model": ... }`,
+  a built-in shape or a file), `"@mesh"` for the mesh the pass draws, where
+  its model puts it, or `"<pass>.mesh"` for that of another pass. One entry
+  can stand without the list. With no input at all, the rays of a pass that
+  draws a mesh can hit that mesh: enough for a model to shadow itself.
+- Meshes move with their models (`"spinY"`, or the Model rows in the window).
+- Triangles are hit from either side unless the ray's flags say otherwise.
+  All of them are opaque.
+- The corners of the triangle that was hit
+  (`CommittedGetIntersectionTriangleVertexPositions()`), which is what the
+  example makes its normals from, need a device with
+  `VK_KHR_ray_tracing_position_fetch`. Nothing else of a mesh reaches the
+  shader yet: no normals or uvs of the hit.
+- `@invViewProj` turns a place in the picture back into the world, for the ray
+  through a pixel.
+- The device has to have `VK_KHR_ray_query`; gpuspy says so when it has not.
 
 ## Compute shaders
 

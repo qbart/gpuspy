@@ -52,9 +52,12 @@ they are planned:
      hull shader's would be per patch, carried through the patch constants.
    - Patches other than the mesh's triangles: quads for the built-in plane,
      or control points from a file.
-2. **Ray queries.** Rays traced inside a fragment or compute shader, against
-   an acceleration structure gpuspy builds from a pass's mesh and hands over
-   as an input.
+2. **Ray queries**: done, see the README. Left out:
+   - The normals, uvs and other attributes of the mesh that was hit; they
+     come with buffers as inputs (4). Until then a shader has the corners of
+     the triangle, on devices that can tell.
+   - Triangles that are not opaque (any-hit decisions in the shader's loop
+     work, but no mesh can be marked as needing them).
 3. **Geometry shader.** One more stage between the vertex and the fragment
    shader, watched per vertex it emits.
 4. **Mesh and task shaders.** They read the mesh from buffers rather than
