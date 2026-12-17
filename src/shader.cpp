@@ -20,6 +20,7 @@ const char* stageName(Stage stage) {
     case Stage::Vertex: return "vertex";
     case Stage::Hull: return "hull";
     case Stage::Domain: return "domain";
+    case Stage::Geometry: return "geometry";
     case Stage::Fragment: return "fragment";
     case Stage::Compute: return "compute";
     default: return "none";
@@ -73,11 +74,13 @@ struct Build {
     slang::ProgramLayout* layout = nullptr;
     int vertexIndex = -1;
     int hullIndex = -1, domainIndex = -1; // both or neither
+    int geometryIndex = -1;
     int fragmentIndex = -1;
     int computeIndex = -1; // set, and the others not, for a compute shader
     int indexOf(Stage stage) const {
         return stage == Stage::Vertex ? vertexIndex : stage == Stage::Hull ? hullIndex
-             : stage == Stage::Domain ? domainIndex : stage == Stage::Fragment ? fragmentIndex : computeIndex;
+             : stage == Stage::Domain ? domainIndex : stage == Stage::Geometry ? geometryIndex
+             : stage == Stage::Fragment ? fragmentIndex : computeIndex;
     }
     std::string nameOf(Stage stage) const {
         const char* name = layout->getEntryPointByIndex(indexOf(stage))->getName();
@@ -184,10 +187,12 @@ Build build(slang::IGlobalSession* global, const std::string& path, const std::s
         if (stage == SLANG_STAGE_VERTEX) first(b.vertexIndex);
         if (stage == SLANG_STAGE_HULL) first(b.hullIndex);
         if (stage == SLANG_STAGE_DOMAIN) first(b.domainIndex);
+        if (stage == SLANG_STAGE_GEOMETRY) first(b.geometryIndex);
         if (stage == SLANG_STAGE_FRAGMENT) first(b.fragmentIndex);
         if (stage == SLANG_STAGE_COMPUTE) first(b.computeIndex);
     }
-    const bool draws = b.vertexIndex >= 0 || b.fragmentIndex >= 0 || b.hullIndex >= 0 || b.domainIndex >= 0;
+    const bool draws = b.vertexIndex >= 0 || b.fragmentIndex >= 0 || b.hullIndex >= 0 || b.domainIndex >= 0 ||
+                       b.geometryIndex >= 0;
     if (b.computeIndex >= 0 && draws)
         throw CompileError(path + ": has a [shader(\"compute\")] entry point next to one of another stage; "
                                   "a pass runs either a compute shader or a vertex and a fragment "
@@ -390,6 +395,19 @@ void collectLocations(slang::VariableLayoutReflection* var, uint32_t base, slang
     const uint32_t size = (uint32_t)type->getSize(category);
     if (size == 0) return;
     const uint32_t location = base + (uint32_t)var->getOffset(category);
+    // What a geometry shader appends to its stream. Of a stream gpuspy made
+    // carry watches, only the shader's own part counts.
+    if (type->getKind() == slang::TypeReflection::Kind::OutputStream) {
+        auto* element = type->getElementTypeLayout();
+        if (element && element->getKind() == slang::TypeReflection::Kind::Struct) {
+            for (unsigned i = 0; i < element->getFieldCount(); i++) {
+                auto* field = element->getFieldByIndex(i);
+                if (field->getName() && !strcmp(field->getName(), "gpuspy_spy")) continue;
+                collectLocations(field, location, category, out);
+            }
+            return;
+        }
+    }
     if (type->getKind() == slang::TypeReflection::Kind::Struct) {
         for (unsigned i = 0; i < type->getFieldCount(); i++)
             collectLocations(type->getFieldByIndex(i), location, category, out);
@@ -426,7 +444,8 @@ struct Interface {
 Interface interfaceOf(const Build& b) {
     using Category = slang::ParameterCategory;
     auto* vertex = b.layout->getEntryPointByIndex(b.vertexIndex);
-    auto* carrier = b.layout->getEntryPointByIndex(b.domainIndex >= 0 ? b.domainIndex : b.vertexIndex);
+    auto* carrier = b.layout->getEntryPointByIndex(b.geometryIndex >= 0 ? b.geometryIndex
+                                                   : b.domainIndex >= 0 ? b.domainIndex : b.vertexIndex);
     auto* fragment = b.layout->getEntryPointByIndex(b.fragmentIndex);
     return {locationsOf(vertex, Category::VaryingInput), locationsOf(carrier, Category::VaryingOutput),
             locationsOf(fragment, Category::VaryingInput), locationsOf(fragment, Category::VaryingOutput)};
@@ -434,27 +453,88 @@ Interface interfaceOf(const Build& b) {
 
 const char* const kVertexWrapper = "gpuspyVertexMain";
 const char* const kDomainWrapper = "gpuspyDomainMain";
+const char* const kGeometryWrapper = "gpuspyGeometryMain";
 const char* const kFragmentWrapper = "gpuspyFragmentMain";
 
-// The two entry points gpuspy adds, as source to put after the shader's: one
-// around the carrier's, called `wrapper` and with `attributes` in front, and
-// one around the fragment shader's. `location` is the first location free in
-// both stages.
-std::string wrapperSource(const Signature& vertex, const std::string& attributes, const char* wrapper,
-                          const Signature& fragment, uint32_t location) {
+const char* const kWrapperBanner =
+    "\n// ---- added by gpuspy: takes what is watched before the fragment shader to the pixels ----\n";
+
+// The entry point gpuspy puts around the carrier's, as source to put after
+// the shader's: called `wrapper`, with `attributes` in front. `location` is
+// the first location free in the carrier and the fragment shader.
+std::string carrierWrapper(const Signature& vertex, const std::string& attributes, const char* wrapper,
+                           uint32_t location) {
     const std::string at = "[[vk::location(" + std::to_string(location) + ")]] ";
-    const bool vertexVoid = vertex.result == "void", fragmentVoid = fragment.result == "void";
-    std::string out = "\n// ---- added by gpuspy: takes what is watched before the fragment shader to the pixels ----\n";
+    const bool vertexVoid = vertex.result == "void";
     // The shader's own outputs come first, so that they keep their locations.
-    out += attributes + "\nvoid " + wrapper + "(" + vertex.parameters;
+    std::string out = attributes + "\nvoid " + wrapper + "(" + vertex.parameters;
     if (!vertexVoid) out += "out " + vertex.result + " gpuspy_result" + vertex.semantic + ", ";
     out += at + "out GpuspyVaryings gpuspy_out)\n{\n    gpuspyVertexBegin();\n    ";
     if (!vertexVoid) out += "gpuspy_result = ";
     out += vertex.name + "(" + vertex.arguments + ");\n    gpuspy_out = gpuspy_varyings;\n}\n\n";
+    return out;
+}
 
-    out += std::string("[shader(\"fragment\")]\n") + fragment.result + " " + kFragmentWrapper + "(" +
-           fragment.parameters + at + "GpuspyVaryings gpuspy_in)" + fragment.semantic +
-           "\n{\n    gpuspyStoreVaryings(gpuspy_in);\n    ";
+// The same around a geometry shader, whose outputs are what it appends to
+// its stream: gpuspy's entry point takes a stream of vertices that carry the
+// watches along and hands the shader's own a stream that fills them in (see
+// gpuspy.slang). `primitive` is what the shader takes ("triangle").
+std::string geometryWrapper(slang::EntryPointReflection* entry, const std::string& path,
+                            const std::string& primitive, uint32_t maxVertices, uint32_t invocations) {
+    using Kind = slang::TypeReflection::Kind;
+    const std::string name = entry->getName() ? entry->getName() : "";
+    auto fail = [&](const std::string& what) {
+        return CompileError(path + ": a watch in the geometry shader needs gpuspy to call '" + name +
+                            "' from an entry point of its own, and it cannot write that: " + what);
+    };
+    std::string parameters, arguments, stream, flavour, element;
+    for (unsigned i = 0; i < entry->getParameterCount(); i++) {
+        auto* layout = entry->getParameterByIndex(i);
+        auto* variable = layout->getVariable();
+        auto* type = variable ? variable->getType() : nullptr;
+        const std::string parameter = variable && variable->getName() ? variable->getName() : "";
+        const std::string typeName = fullName(type);
+        if (parameter.empty() || typeName.empty()) throw fail("parameter " + std::to_string(i + 1) + " has no name or type");
+        if (i) parameters += ", ", arguments += ", ";
+        if (type->getKind() == Kind::OutputStream) {
+            if (!stream.empty()) throw fail("it has two streams");
+            // "TriangleStream<GeometryOutput>"
+            const size_t open = typeName.find('<'), close = typeName.rfind('>');
+            if (open == std::string::npos || close == std::string::npos || close < open)
+                throw fail("the type of '" + parameter + "' is written in a way it does not know");
+            stream = parameter;
+            flavour = typeName.substr(0, open);
+            element = typeName.substr(open + 1, close - open - 1);
+            parameters += "inout " + flavour + "<GpuspyCarried<" + element + " > > " + parameter;
+            arguments += "gpuspy_stream";
+        } else if (type->getKind() == Kind::Array && layout->getCategory() == slang::ParameterCategory::VaryingInput) {
+            // The vertices of the primitive: "triangle VertexOutput input[3]".
+            parameters += primitive + " " + fullName(type->getElementType()) + " " + parameter + "[" +
+                          std::to_string(type->getElementCount()) + "]";
+            arguments += parameter;
+        } else {
+            parameters += typeName + " " + parameter + semanticOf(layout);
+            arguments += parameter;
+        }
+    }
+    if (stream.empty()) throw fail("it has no stream to append vertices to");
+    std::string out = "#undef TriangleStream\n#undef LineStream\n#undef PointStream\n";
+    out += "[shader(\"geometry\")]\n[maxvertexcount(" + std::to_string(maxVertices) + ")]\n";
+    if (invocations > 1) out += "[instance(" + std::to_string(invocations) + ")]\n";
+    out += std::string("void ") + kGeometryWrapper + "(" + parameters + ")\n{\n    gpuspyVertexBegin();\n";
+    out += "    Gpuspy" + flavour + "<" + element + " > gpuspy_stream;\n    gpuspy_stream.inner = " + stream + ";\n";
+    out += "    " + name + "(" + arguments + ");\n}\n\n";
+    return out;
+}
+
+// The entry point gpuspy puts around the fragment shader's, which writes
+// what arrives at `location` to the watch images.
+std::string fragmentWrapper(const Signature& fragment, uint32_t location) {
+    const std::string at = "[[vk::location(" + std::to_string(location) + ")]] ";
+    const bool fragmentVoid = fragment.result == "void";
+    std::string out = std::string("[shader(\"fragment\")]\n") + fragment.result + " " + kFragmentWrapper + "(" +
+                      fragment.parameters + at + "GpuspyVaryings gpuspy_in)" + fragment.semantic +
+                      "\n{\n    gpuspyStoreVaryings(gpuspy_in);\n    ";
     if (!fragmentVoid) out += "return ";
     out += fragment.name + "(" + fragment.arguments + ");\n}\n";
     return out;
@@ -516,6 +596,27 @@ bool parseWatchKey(const std::string& key, Watch& w) {
     w.trigger = kind == "trigger";
     w.hash = spComputeStringHash(key.data(), key.size());
     return true;
+}
+
+// The operand of an execution mode a SPIR-V module declares (1 for a mode
+// that has none), or 0 when it does not declare the mode.
+uint32_t executionMode(const std::vector<uint32_t>& spirv, uint32_t mode) {
+    for (size_t at = 5; at < spirv.size();) {
+        const uint32_t count = spirv[at] >> 16, opcode = spirv[at] & 0xffff;
+        if (count == 0) break;
+        if (opcode == 16 && count >= 3 && spirv[at + 2] == mode) return count >= 4 ? spirv[at + 3] : 1;
+        at += count;
+    }
+    return 0;
+}
+
+// What a geometry shader takes, as its input is written in the shader.
+std::string geometryInputOf(const std::vector<uint32_t>& spirv) {
+    if (executionMode(spirv, 19)) return "point";
+    if (executionMode(spirv, 20)) return "line";
+    if (executionMode(spirv, 21)) return "lineadj";
+    if (executionMode(spirv, 23)) return "triangleadj";
+    return "triangle";
 }
 
 // What a domain shader's patches are, from its code: "tri", "quad" or "isoline".
@@ -593,7 +694,7 @@ ShaderProgram Compiler::compile(const std::string& path, const CompileOptions& o
         // the helper functions; say what it means for the user.
         std::string message = e.what();
         if (message.find("gpuspyFragCoord") != std::string::npos || message.find("gpuspyThreadId") != std::string::npos)
-            message += "\ngpuspy: WATCH, WATCH_AS and CAPTURE_IF can only be used in a vertex, domain, fragment "
+            message += "\ngpuspy: WATCH, WATCH_AS and CAPTURE_IF can only be used in a vertex, domain, geometry, fragment "
                        "or compute shader (and functions it calls).";
         throw CompileError(message);
     }
@@ -689,30 +790,43 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
         bool anyCarried = false;
         const bool compute = probe.computeIndex >= 0;
         const bool tessellated = probe.hullIndex >= 0;
-        out.carrier = tessellated ? Stage::Domain : Stage::Vertex;
+        const bool geometry = probe.geometryIndex >= 0;
+        out.carrier = geometry ? Stage::Geometry : tessellated ? Stage::Domain : Stage::Vertex;
         if (tessellated) {
             out.patchDomain = patchDomainOf(spirvOf(probe, probe.domainIndex));
             out.patchPoints = patchPointsOf(probe.layout->getEntryPointByIndex(probe.hullIndex));
         }
+        uint32_t geometryInvocations = 1;
+        if (geometry) {
+            const std::vector<uint32_t> code = spirvOf(probe, probe.geometryIndex);
+            out.geometryInput = geometryInputOf(code);
+            out.geometryVertices = executionMode(code, 26); // OutputVertices
+            geometryInvocations = std::max(executionMode(code, 0), 1u); // Invocations
+        }
         if (compute)
             for (auto& w : out.watches) w.stages = 1u << (uint32_t)Stage::Compute;
         if (!out.watches.empty() && !compute) {
-            for (Stage stage : {Stage::Vertex, Stage::Hull, Stage::Domain, Stage::Fragment}) {
+            for (Stage stage : {Stage::Vertex, Stage::Hull, Stage::Domain, Stage::Geometry, Stage::Fragment}) {
                 if (probe.indexOf(stage) < 0) continue;
                 const std::vector<uint32_t> keys = constantsOf(spirvOf(probe, probe.indexOf(stage)));
                 for (auto& w : out.watches)
                     if (std::find(keys.begin(), keys.end(), w.hash) != keys.end()) w.stages |= 1u << (uint32_t)stage;
             }
             for (auto& w : out.watches) {
-                // With tessellation the vertex and the hull shader hand their
-                // outputs to another stage, not to the pixels.
-                for (Stage stage : {Stage::Vertex, Stage::Hull})
-                    if (tessellated && w.in(stage))
-                        throw CompileError(path + ": line " + std::to_string(w.line) + ": '" + w.name +
-                                           "' is watched in the " + stageName(stage) +
-                                           " shader of a shader with tessellation, and gpuspy cannot take a value "
-                                           "from there to the pixels yet. Watch it in the domain shader, which "
-                                           "gets the control points and the patch constants as inputs.");
+                // Only the stage right before the fragment shader hands its
+                // outputs to the pixels; the ones before it hand theirs to
+                // another stage.
+                for (Stage stage : {Stage::Vertex, Stage::Hull, Stage::Domain}) {
+                    if (stage == out.carrier || !w.in(stage)) continue;
+                    const std::string with = geometry ? "a geometry shader" : "tessellation";
+                    const std::string advice =
+                        geometry ? "Watch it in the geometry shader, which gets the vertices as inputs."
+                                 : "Watch it in the domain shader, which gets the control points and the patch "
+                                   "constants as inputs.";
+                    throw CompileError(path + ": line " + std::to_string(w.line) + ": '" + w.name +
+                                       "' is watched in the " + stageName(stage) + " shader of a shader with " + with +
+                                       ", and gpuspy cannot take a value from there to the pixels yet. " + advice);
+                }
                 w.carried = w.in(out.carrier);
                 anyCarried = anyCarried || w.carried;
             }
@@ -721,18 +835,35 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
         if (anyCarried) {
             uint32_t next = 0;
             for (uint32_t location : original.carrierOut) next = std::max(next, location + 1);
-            for (uint32_t location : original.fragmentIn) next = std::max(next, location + 1);
+            if (geometry) {
+                // What carries the watches follows the shader's own in the
+                // vertices it appends, which puts it right after them; the
+                // fragment shader has to find it there.
+                for (uint32_t location : original.fragmentIn)
+                    if (location >= next)
+                        throw CompileError(path + ": the fragment shader reads location " + std::to_string(location) +
+                                           ", which the geometry shader does not write; with a watch in the "
+                                           "geometry shader gpuspy needs the locations after its outputs");
+            } else {
+                for (uint32_t location : original.fragmentIn) next = std::max(next, location + 1);
+            }
             wrapperLocation = next;
-            const std::string attributes =
-                tessellated ? "[shader(\"domain\")]\n[domain(\"" + out.patchDomain + "\")]" : "[shader(\"vertex\")]";
-            wrappers = wrapperSource(signatureOf(probe.layout->getEntryPointByIndex(probe.indexOf(out.carrier)), path),
-                                     attributes, tessellated ? kDomainWrapper : kVertexWrapper,
-                                     signatureOf(probe.layout->getEntryPointByIndex(probe.fragmentIndex), path),
-                                     wrapperLocation);
-            // The entry points of the real build: gpuspy's two, and the
-            // shader's own for the stages before the carrier.
-            if (tessellated) only = {probe.nameOf(Stage::Vertex), probe.nameOf(Stage::Hull), kDomainWrapper};
-            else only = {kVertexWrapper};
+            auto* carrier = probe.layout->getEntryPointByIndex(probe.indexOf(out.carrier));
+            if (geometry)
+                wrappers = geometryWrapper(carrier, path, out.geometryInput, out.geometryVertices, geometryInvocations);
+            else
+                wrappers = carrierWrapper(signatureOf(carrier, path),
+                                          tessellated ? "[shader(\"domain\")]\n[domain(\"" + out.patchDomain + "\")]"
+                                                      : "[shader(\"vertex\")]",
+                                          tessellated ? kDomainWrapper : kVertexWrapper, wrapperLocation);
+            wrappers = kWrapperBanner + wrappers +
+                       fragmentWrapper(signatureOf(probe.layout->getEntryPointByIndex(probe.fragmentIndex), path),
+                                       wrapperLocation);
+            // The entry points of the real build: the shader's own for the
+            // stages before the carrier, then gpuspy's two.
+            for (Stage stage : {Stage::Vertex, Stage::Hull, Stage::Domain})
+                if (stage != out.carrier && probe.indexOf(stage) >= 0) only.push_back(probe.nameOf(stage));
+            only.push_back(geometry ? kGeometryWrapper : tessellated ? kDomainWrapper : kVertexWrapper);
             only.push_back(kFragmentWrapper);
         }
         for (unsigned i = 0; i < probe.layout->getParameterCount(); i++) {
@@ -787,6 +918,7 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
         macros.push_back({"GPUSPY_VERTEX_WATCHES", std::to_string(vertexWatches)});
         macros.push_back({"GPUSPY_VERTEX_SLOT_TABLE", slots + "0xffffffffu)"});
         macros.push_back({"GPUSPY_VERTEX_LAYER_TABLE", layers + "0xffffffffu)"});
+        if (out.carrier == Stage::Geometry) macros.push_back({"GPUSPY_GEOMETRY_STREAMS", "1"});
     }
     Build b = wrappers.empty()
                   ? build(global, path, source, options, macros)
@@ -827,9 +959,11 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
             out.domainSpirv = spirvOf(b, b.domainIndex);
             dropSpacingAndWinding(out.domainSpirv);
         }
+        if (b.geometryIndex >= 0) out.geometrySpirv = spirvOf(b, b.geometryIndex);
     }
 
-    for (auto* code : {&out.vertexSpirv, &out.hullSpirv, &out.domainSpirv, &out.fragmentSpirv, &out.computeSpirv}) {
+    for (auto* code : {&out.vertexSpirv, &out.hullSpirv, &out.domainSpirv, &out.geometrySpirv, &out.fragmentSpirv,
+                       &out.computeSpirv}) {
         const uint32_t rayQuery = 4472, rayQueryPositionFetch = 5391;
         out.rayQuery = out.rayQuery || hasCapability(*code, rayQuery);
         out.positionFetch = out.positionFetch || hasCapability(*code, rayQueryPositionFetch);

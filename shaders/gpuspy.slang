@@ -153,6 +153,50 @@ void gpuspyStoreVaryings(GpuspyVaryings v)
     }
 }
 
+#ifdef GPUSPY_GEOMETRY_STREAMS
+
+// A geometry shader hands its vertices over through a stream, so what it
+// watched travels with each vertex as it is appended: the host's entry point
+// takes a stream of these, and the shader's own gets one of the streams below
+// in place of the TriangleStream, LineStream or PointStream it asks for (see
+// the end of this file).
+struct GpuspyCarried<T>
+{
+    T              gpuspy_user;
+    GpuspyVaryings gpuspy_spy;
+};
+
+GpuspyCarried<T> gpuspyCarry<T>(T vertex)
+{
+    GpuspyCarried<T> carried;
+    carried.gpuspy_user = vertex;
+    carried.gpuspy_spy  = gpuspy_varyings;
+    return carried;
+}
+
+struct GpuspyTriangleStream<T>
+{
+    TriangleStream<GpuspyCarried<T> > inner;
+    [mutating] void Append(T vertex) { inner.Append(gpuspyCarry(vertex)); }
+    [mutating] void RestartStrip()   { inner.RestartStrip(); }
+};
+
+struct GpuspyLineStream<T>
+{
+    LineStream<GpuspyCarried<T> > inner;
+    [mutating] void Append(T vertex) { inner.Append(gpuspyCarry(vertex)); }
+    [mutating] void RestartStrip()   { inner.RestartStrip(); }
+};
+
+struct GpuspyPointStream<T>
+{
+    PointStream<GpuspyCarried<T> > inner;
+    [mutating] void Append(T vertex) { inner.Append(gpuspyCarry(vertex)); }
+    [mutating] void RestartStrip()   { inner.RestartStrip(); }
+};
+
+#endif // GPUSPY_GEOMETRY_STREAMS
+
 #endif // GPUSPY_VERTEX_WATCHES
 
 void gpuspyStoreVertex(uint keyHash, uint meta, float4 value)
@@ -179,6 +223,8 @@ void gpuspyStore(uint keyHash, uint kind, uint components, float4 value)
     case vertex:
         gpuspyStoreVertex(keyHash, meta, value);
     case domain:
+        gpuspyStoreVertex(keyHash, meta, value);
+    case geometry:
         gpuspyStoreVertex(keyHash, meta, value);
     case fragment:
         gpuspyStoreLayer(gpuspyLayerOf(keyHash), meta, value);
@@ -216,3 +262,11 @@ void gpuspyTrigger(uint k, bool v) { gpuspyStore(k, kGpuspyTrigger, 1, float4(v 
 
 #endif // GPUSPY
 #endif // GPUSPY_SLANG
+
+#ifdef GPUSPY_GEOMETRY_STREAMS
+// From here on, which is the shader itself, a stream is one that carries the
+// watches along. These come last so that nothing above is affected.
+#define TriangleStream GpuspyTriangleStream
+#define LineStream     GpuspyLineStream
+#define PointStream    GpuspyPointStream
+#endif

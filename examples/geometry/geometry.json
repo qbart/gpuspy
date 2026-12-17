@@ -1,0 +1,28 @@
+// A sphere whose triangles a geometry shader moves apart as a wave passes;
+// see geometry.slang.
+//   gpuspy view examples/geometry/geometry.json
+{
+  "shader": "geometry.slang",
+  "size": [512, 512],
+  "clearColor": [0.02, 0.02, 0.03, 1],
+  "frames": 240,
+
+  "mesh": { "shape": "sphere", "radius": 1, "segments": 28 },
+  "model": { "spinY": 12 },
+
+  // The triangles come apart, so their backs show.
+  "cull": "none",
+
+  "camera": { "distance": 4.2, "yaw": 25, "pitch": 18, "fov": 40 },
+
+  "inputs": {
+    "scene.viewProj": "@viewProj",
+    "scene.model": "@model",
+    "scene.time": "@time",
+
+    "burst.push": 0.3,
+    "burst.shrink": 0.45,
+    "burst.waves": 1.6,
+    "burst.edgeWidth": 1.2
+  }
+}

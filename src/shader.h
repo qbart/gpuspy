@@ -62,7 +62,7 @@ struct VertexInput {
 };
 
 // The stages a shader can have, in the order they run.
-enum class Stage : uint32_t { Vertex, Hull, Domain, Fragment, Compute, Count };
+enum class Stage : uint32_t { Vertex, Hull, Domain, Geometry, Fragment, Compute, Count };
 const char* stageName(Stage stage);
 
 struct Watch {
@@ -94,6 +94,10 @@ struct ShaderProgram {
     std::vector<uint32_t> fragmentSpirv;
     std::vector<uint32_t> hullSpirv, domainSpirv; // both or neither
     bool tessellated() const { return !hullSpirv.empty(); }
+    std::vector<uint32_t> geometrySpirv; // set when there is a geometry shader
+    bool geometry() const { return !geometrySpirv.empty(); }
+    std::string geometryInput;          // what it takes: "triangle", "line", "point", ...
+    uint32_t geometryVertices = 0;      // its [maxvertexcount]
     uint32_t patchPoints = 3;           // control points of a patch the hull shader takes
     std::string patchDomain;            // "tri", "quad" or "isoline"
     Stage carrier = Stage::Vertex;      // the stage whose outputs go to the fragment shader

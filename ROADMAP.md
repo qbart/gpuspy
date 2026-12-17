@@ -44,7 +44,8 @@ README). Not there yet:
 ## More shader stages
 
 A pass runs a vertex and a fragment shader, with a hull and a domain shader
-between them if it is tessellated, or a compute shader. The rest, in the order
+and a geometry shader between them if the shader has them, or a compute
+shader. A fragment or compute shader can trace rays. The rest, in the order
 they are planned:
 
 1. **Tessellation** (hull and domain shader): done, see the README. Left out:
@@ -58,8 +59,10 @@ they are planned:
      the triangle, on devices that can tell.
    - Triangles that are not opaque (any-hit decisions in the shader's loop
      work, but no mesh can be marked as needing them).
-3. **Geometry shader.** One more stage between the vertex and the fragment
-   shader, watched per vertex it emits.
+3. **Geometry shader**: done, see the README. Left out:
+   - Watches in the stages before it.
+   - Inputs other than triangles (points, lines, adjacency), which need the
+     mesh drawn as something else.
 4. **Mesh and task shaders.** They read the mesh from buffers rather than
    vertex inputs, so buffers as inputs come with them.
 5. **The ray tracing pipeline** (ray generation, closest hit, miss, any hit).

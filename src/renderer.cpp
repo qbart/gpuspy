@@ -112,6 +112,18 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                                          " control points; gpuspy hands a mesh over as triangles, so it has to "
                                          "take InputPatch<..., 3>");
         }
+        if (program_.geometry()) {
+            stages_ |= VK_SHADER_STAGE_GEOMETRY_BIT;
+            if (!gpu_.geometry)
+                throw GpuError("the shader has a geometry shader, and this device (" + gpu_.deviceName +
+                               ") has none");
+            // The same goes for what a geometry shader takes. After a
+            // tessellator it is whatever that makes.
+            if (!program_.tessellated() && program_.geometryInput != "triangle")
+                throw std::runtime_error("the geometry shader takes a " + program_.geometryInput +
+                                         "; gpuspy hands a mesh over as triangles, so it has to take "
+                                         "`triangle ... input[3]`");
+        }
 
         if (!compute && program_.colorOutputCount != 1)
             throw GpuError("the fragment shader must return exactly one colour (it returns " +
@@ -121,8 +133,9 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                            "supports at most " + std::to_string(gpu_.properties.limits.maxImageArrayLayers));
         // A location holds four components, and the limits count components.
         const auto& limits = gpu_.properties.limits;
-        const uint32_t outputs = program_.tessellated() ? limits.maxTessellationEvaluationOutputComponents
-                                                        : limits.maxVertexOutputComponents;
+        const uint32_t outputs = program_.geometry()     ? limits.maxGeometryOutputComponents
+                                 : program_.tessellated() ? limits.maxTessellationEvaluationOutputComponents
+                                                          : limits.maxVertexOutputComponents;
         const uint32_t locations = std::min(outputs, limits.maxFragmentInputComponents) / 4;
         if (program_.varyingLocations > locations) {
             size_t carried = 0;
@@ -132,6 +145,18 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                            " outputs, " + std::to_string(carried) + " of its watches included, but " +
                            "this device passes at most " + std::to_string(locations) +
                            " to the fragment shader; watch fewer values in the " + stage + " shader at a time");
+        }
+        // A geometry shader is also limited in what all its vertices take
+        // together, the position included.
+        const uint64_t emitted = (uint64_t)(program_.varyingLocations * 4 + 4) * program_.geometryVertices;
+        if (program_.geometry() && emitted > limits.maxGeometryTotalOutputComponents) {
+            size_t carried = 0;
+            for (auto& watch : program_.watches) carried += watch.carried;
+            throw GpuError("the geometry shader would emit " + std::to_string(emitted) + " numbers for its " +
+                           std::to_string(program_.geometryVertices) + " vertices, " + std::to_string(carried) +
+                           " watches included, but this device takes at most " +
+                           std::to_string(limits.maxGeometryTotalOutputComponents) +
+                           "; watch fewer values in the geometry shader at a time");
         }
         const ShaderParam* output = nullptr; // the image a compute shader writes its picture to
         for (auto& p : program_.params) {
@@ -424,6 +449,7 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
             hullModule_ = createModule(gpu_, program_.hullSpirv);
             domainModule_ = createModule(gpu_, program_.domainSpirv);
         }
+        if (program_.geometry()) geometryModule_ = createModule(gpu_, program_.geometrySpirv);
         std::vector<uint32_t> early = program_.fragmentSpirv;
         twoPass_ = watching && addEarlyFragmentTests(early);
         if (twoPass_) fragmentEarlyModule_ = createModule(gpu_, early);
@@ -449,6 +475,7 @@ void Renderer::destroyAll() {
     if (fragmentModule_) vkDestroyShaderModule(device, fragmentModule_, nullptr);
     if (hullModule_) vkDestroyShaderModule(device, hullModule_, nullptr);
     if (domainModule_) vkDestroyShaderModule(device, domainModule_, nullptr);
+    if (geometryModule_) vkDestroyShaderModule(device, geometryModule_, nullptr);
     if (fragmentEarlyModule_) vkDestroyShaderModule(device, fragmentEarlyModule_, nullptr);
     if (computeModule_) vkDestroyShaderModule(device, computeModule_, nullptr);
     if (pipelineLayout_) vkDestroyPipelineLayout(device, pipelineLayout_, nullptr);
@@ -466,7 +493,7 @@ void Renderer::destroyAll() {
     for (Image* im : {&color_, &depth_, &watchValues_, &watchMeta_}) gpu_.destroy(*im);
     pipeline_ = depthPipeline_ = linePipeline_ = lineDepthPipeline_ = VK_NULL_HANDLE;
     vertexModule_ = fragmentModule_ = fragmentEarlyModule_ = computeModule_ = VK_NULL_HANDLE;
-    hullModule_ = domainModule_ = VK_NULL_HANDLE;
+    hullModule_ = domainModule_ = geometryModule_ = VK_NULL_HANDLE;
     pipelineLayout_ = VK_NULL_HANDLE;
     descriptorPool_ = VK_NULL_HANDLE;
     sampler_ = clampSampler_ = VK_NULL_HANDLE;
@@ -509,6 +536,7 @@ VkPipeline Renderer::createPipeline(VkShaderModule fragment, VkCompareOp depthCo
     stage(VK_SHADER_STAGE_VERTEX_BIT, vertexModule_);
     if (hullModule_) stage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, hullModule_);
     if (domainModule_) stage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, domainModule_);
+    if (geometryModule_) stage(VK_SHADER_STAGE_GEOMETRY_BIT, geometryModule_);
     stage(VK_SHADER_STAGE_FRAGMENT_BIT, fragment);
 
     VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};

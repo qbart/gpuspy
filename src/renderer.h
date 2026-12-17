@@ -177,6 +177,7 @@ private:
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkShaderModule vertexModule_ = VK_NULL_HANDLE, fragmentModule_ = VK_NULL_HANDLE;
     VkShaderModule hullModule_ = VK_NULL_HANDLE, domainModule_ = VK_NULL_HANDLE; // with tessellation
+    VkShaderModule geometryModule_ = VK_NULL_HANDLE;
     std::set<std::string> unplaced_; // acceleration structures setRays() was not called for yet
     VkShaderModule fragmentEarlyModule_ = VK_NULL_HANDLE;
     VkShaderModule computeModule_ = VK_NULL_HANDLE;

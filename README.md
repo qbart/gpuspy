@@ -14,12 +14,12 @@ WATCH(n);                       // a picture and min/max/mean of n
 CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 ```
 
-- **Watch anything.** `WATCH(x)` works in vertex, domain, fragment and compute
+- **Watch anything.** `WATCH(x)` works in vertex, domain, geometry, fragment and compute
   shaders and in the functions they call, on floats, ints, uints, bools and
   vectors of them.
-- **Tessellation and rays.** A hull and a domain shader between the vertex and
-  the fragment shader; rays traced inside a fragment or compute shader against
-  meshes the project file lists.
+- **More than two stages.** A hull and a domain shader, a geometry shader, or
+  both, between the vertex and the fragment shader; rays traced inside a
+  fragment or compute shader against meshes the project file lists.
 - **A project is two text files.** A `.slang` shader and a `.json` file that
   says what to draw it on and where each input comes from: numbers, formulas,
   colours, textures, gradients, the output of another pass.
@@ -43,6 +43,7 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 - [Inputs](#inputs)
 - [Several passes](#several-passes)
 - [Tessellation](#tessellation)
+- [Geometry shaders](#geometry-shaders)
 - [Ray queries](#ray-queries)
 - [Compute shaders](#compute-shaders)
 
@@ -75,10 +76,10 @@ Each is a folder under [`examples/`](examples) with a project file to open:
 | ![vertex](docs/example-vertex.png) | ![compute](docs/example-compute.png) | ![water](docs/example-water.png) |
 | Watches in the vertex shader. | A compute shader whose picture a second pass reads. | Waves on a plane of 300 by 300 segments, with a ripple texture. |
 
-| [tessellation](examples/tessellation) | [rays](examples/rays) |
-|:---:|:---:|
-| ![tessellation](docs/example-tessellation.png) | ![rays](docs/example-rays.png) |
-| A hull and a domain shader cut 128 triangles finer near the camera. | A fragment shader that traces rays: shadows and a mirror. |
+| [tessellation](examples/tessellation) | [geometry](examples/geometry) | [rays](examples/rays) |
+|:---:|:---:|:---:|
+| ![tessellation](docs/example-tessellation.png) | ![geometry](docs/example-geometry.png) | ![rays](docs/example-rays.png) |
+| A hull and a domain shader cut 128 triangles finer near the camera. | A geometry shader moves the triangles of a sphere apart. | A fragment shader that traces rays: shadows and a mirror. |
 
 ## Build
 
@@ -229,8 +230,8 @@ JSON, with comments allowed. This one is shortened from `examples/water`:
 ## Watches
 
 `WATCH(x)`, `WATCH_AS("name", x)` and `CAPTURE_IF(condition)` work in the
-fragment shader, in the vertex shader, in the domain shader, in a compute
-shader and in the functions they call, on floats, ints, uints and bools and
+fragment shader, in the vertex shader, in the domain shader, in the geometry
+shader, in a compute shader and in the functions they call, on floats, ints, uints and bools and
 vectors of them.
 
 Every watch is a picture with one value per pixel:
@@ -244,7 +245,9 @@ Every watch is a picture with one value per pixel:
   a device has 16 to 32 in all; gpuspy says so when they run out.
 - With [tessellation](#tessellation), the domain shader takes the vertex
   shader's place in this: its watches are the ones carried to the pixels, and
-  the triangles are the small ones it is run for.
+  the triangles are the small ones it is run for. With a
+  [geometry shader](#geometry-shaders) it is that one, and the triangles are
+  those it appends.
 - In a compute shader, a pixel is a cell of the grid the shader runs over (see
   below) and has the value of the thread whose id has that x and y.
 - In a loop the last pass through it wins, and a watch in a branch has a value
@@ -374,6 +377,44 @@ window to see the triangles.
   the domain shader gets the control points and the patch constants as
   inputs, so what the hull shader decided can be watched there.
 - The device has to support tessellation. MoltenVK on macOS is expected to.
+
+## Geometry shaders
+
+A `[shader("geometry")]` entry point runs between the vertex shader (or the
+domain shader, with tessellation) and the fragment shader. It gets each
+triangle whole and appends what it wants drawn: the same triangle moved,
+several, lines, points, or nothing. `examples/geometry` moves the triangles of
+a sphere apart and outlines them.
+
+![The geometry example in the window: a sphere whose triangles come apart in bands, with the watches of the geometry shader](docs/window-geometry.png)
+
+```slang
+[shader("geometry")]
+[maxvertexcount(3)]
+void geometryMain(triangle Corner input[3], inout TriangleStream<GeometryOutput> stream)
+{
+    float3 normal = normalize(cross(input[1].position - input[0].position,
+                                    input[2].position - input[0].position));
+    WATCH_AS("face normal", normal);   // the same for the whole triangle
+    for (uint i = 0; i < 3; i++)
+    {
+        GeometryOutput output = ...;
+        WATCH_AS("corner", output.corner); // one for each vertex, blended across
+        stream.Append(output);
+    }
+}
+```
+
+- It takes `triangle ... input[3]`: gpuspy hands a mesh over as triangles. It
+  can append to a `TriangleStream`, a `LineStream` or a `PointStream`.
+- A vertex takes along what was watched up to the moment it is appended. A
+  watch shows on a triangle if it ran before the triangle's first vertex was
+  appended; one that runs for each vertex is blended across like any float.
+- Watches work in the geometry and the fragment shader. In the stages before
+  a geometry shader they do not yet, and gpuspy says so; the geometry shader
+  gets the vertices as inputs, so what they hold can be watched there.
+- The device has to have geometry shaders. Metal has none, so MoltenVK on
+  macOS cannot run these.
 
 ## Ray queries
 
