@@ -4,16 +4,17 @@ Things known to be worth doing, not yet done.
 
 ## Performance
 
-- **Measure a frame on a real GPU.** `gpuspy check <project.json>` ends with how
-  long a frame takes the way the window renders it and where the time goes: on
-  the CPU (recording, waiting for the GPU, reading the results) and on the GPU
-  (each pass, the statistics). The window shows the same under "Loaded".
-  The last figure from an RTX 5090 is 4.6 ms per frame for `examples/mesh`
-  (512x512, five watches), taken when every pass and its statistics still had a
-  submit and a wait of their own. Since then a frame is one submit
-  (`Session::render`) and the pictures ride in the frame the window draws
-  anyway; that has only been timed on a software renderer, where drawing is
-  nearly all of the frame. What to do next depends on that measurement.
+- **The wait for the GPU.** On an RTX 5090 (Linux) the window showed 4.4 ms
+  per frame for `examples/vertex`, `examples/inputs` and `examples/compute`
+  alike, of which the GPU worked for 0.3 ms (draws 0.02 to 0.04 ms, statistics
+  0.25 to 0.29 ms) and the rest was `submit and wait`. The same 4 ms whatever
+  the frame holds points at the wait itself, so `Gpu::endCommands` now asks
+  whether the frame is done for up to 2 ms before it sleeps. Not yet measured
+  on that machine: if `submit and wait` there is still 4 ms, the time goes
+  somewhere else (run `gpuspy check`, which has no window, to rule out the
+  display), and the polling can come out again.
+- **Statistics are most of the GPU's work** in those measurements, about
+  0.25 ms for five 512x512 watches. Only worth a look once the wait is gone.
 
 ## Watches
 

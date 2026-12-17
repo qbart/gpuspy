@@ -1,7 +1,9 @@
 #include "gpu.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 namespace gpuspy {
 
@@ -328,7 +330,19 @@ void Gpu::endCommands(VkCommandBuffer cmd) {
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
     check(vkQueueSubmit(queue, 1, &submit, fence_), "submitting commands");
-    check(vkWaitForFences(device, 1, &fence_, VK_TRUE, UINT64_MAX), "waiting for the GPU");
+    // A frame is often done in a fraction of a millisecond, and sleeping until
+    // the driver wakes this thread can take far longer than that: an RTX 5090
+    // was waited on for 4.4 ms per frame that took it 0.3 ms. So keep asking
+    // for a short while first, and sleep only for work that takes longer.
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point asked = Clock::now();
+    VkResult done = vkGetFenceStatus(device, fence_);
+    while (done == VK_NOT_READY && Clock::now() - asked < std::chrono::milliseconds(2)) {
+        std::this_thread::yield();
+        done = vkGetFenceStatus(device, fence_);
+    }
+    if (done == VK_NOT_READY) done = vkWaitForFences(device, 1, &fence_, VK_TRUE, UINT64_MAX);
+    check(done, "waiting for the GPU");
     check(vkResetFences(device, 1, &fence_), "resetting the fence");
     vkFreeCommandBuffers(device, commandPool, 1, &cmd);
 }
