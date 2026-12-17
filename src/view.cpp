@@ -785,7 +785,13 @@ void Viewer::buildTiles() {
         const auto& watches = pass.renderer->program().watches;
         // The watches of each stage are listed together, in the order the
         // stages run; within a stage, in the order of the code.
-        auto rank = [](const Watch& w) { return w.vertex && w.fragment ? 1 : w.vertex ? 0 : 2; };
+        // By the first stage a watch is in; one that is in two comes after
+        // those that are only in the first.
+        auto rank = [](const Watch& w) {
+            uint32_t first = 0;
+            while (first < (uint32_t)Stage::Count && !(w.stages & (1u << first))) first++;
+            return first * 2 + ((w.stages & (w.stages - 1)) ? 1 : 0);
+        };
         std::vector<size_t> order(watches.size());
         for (size_t w = 0; w < order.size(); w++) order[w] = w;
         std::stable_sort(order.begin(), order.end(),

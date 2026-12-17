@@ -43,12 +43,15 @@ README). Not there yet:
 
 ## More shader stages
 
-A pass runs a vertex and a fragment shader, or a compute shader. The rest, in
-the order they are planned:
+A pass runs a vertex and a fragment shader, with a hull and a domain shader
+between them if it is tessellated, or a compute shader. The rest, in the order
+they are planned:
 
-1. **Tessellation** (hull and domain shader). The pass draws patches instead
-   of triangles. Watches in the domain shader work like those in the vertex
-   shader; those in the hull shader are per patch.
+1. **Tessellation** (hull and domain shader): done, see the README. Left out:
+   - Watches in the vertex and the hull shader of a tessellated shader. The
+     hull shader's would be per patch, carried through the patch constants.
+   - Patches other than the mesh's triangles: quads for the built-in plane,
+     or control points from a file.
 2. **Ray queries.** Rays traced inside a fragment or compute shader, against
    an acceleration structure gpuspy builds from a pass's mesh and hands over
    as an input.

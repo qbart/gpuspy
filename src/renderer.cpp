@@ -101,6 +101,17 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         const bool compute = program_.compute();
         stages_ = compute ? VK_SHADER_STAGE_COMPUTE_BIT
                           : VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        if (program_.tessellated()) {
+            stages_ |= VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+            if (!gpu_.tessellation)
+                throw GpuError("the shader has a hull and a domain shader, and this device (" + gpu_.deviceName +
+                               ") has no tessellation");
+            // A mesh is handed over as its triangles, one patch each.
+            if (program_.patchPoints != 3)
+                throw std::runtime_error("the hull shader takes patches of " + std::to_string(program_.patchPoints) +
+                                         " control points; gpuspy hands a mesh over as triangles, so it has to "
+                                         "take InputPatch<..., 3>");
+        }
 
         if (!compute && program_.colorOutputCount != 1)
             throw GpuError("the fragment shader must return exactly one colour (it returns " +
@@ -109,15 +120,18 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
             throw GpuError("the shader has " + std::to_string(layers) + " watches but this device "
                            "supports at most " + std::to_string(gpu_.properties.limits.maxImageArrayLayers));
         // A location holds four components, and the limits count components.
-        const uint32_t locations = std::min(gpu_.properties.limits.maxVertexOutputComponents,
-                                            gpu_.properties.limits.maxFragmentInputComponents) / 4;
+        const auto& limits = gpu_.properties.limits;
+        const uint32_t outputs = program_.tessellated() ? limits.maxTessellationEvaluationOutputComponents
+                                                        : limits.maxVertexOutputComponents;
+        const uint32_t locations = std::min(outputs, limits.maxFragmentInputComponents) / 4;
         if (program_.varyingLocations > locations) {
-            size_t vertexWatches = 0;
-            for (auto& watch : program_.watches) vertexWatches += watch.vertex;
-            throw GpuError("the vertex shader would need " + std::to_string(program_.varyingLocations) +
-                           " outputs, " + std::to_string(vertexWatches) + " of its watches included, but " +
+            size_t carried = 0;
+            for (auto& watch : program_.watches) carried += watch.carried;
+            const std::string stage = stageName(program_.carrier);
+            throw GpuError("the " + stage + " shader would need " + std::to_string(program_.varyingLocations) +
+                           " outputs, " + std::to_string(carried) + " of its watches included, but " +
                            "this device passes at most " + std::to_string(locations) +
-                           " to the fragment shader; watch fewer values in the vertex shader at a time");
+                           " to the fragment shader; watch fewer values in the " + stage + " shader at a time");
         }
         const ShaderParam* output = nullptr; // the image a compute shader writes its picture to
         for (auto& p : program_.params) {
@@ -393,6 +407,10 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         // the visible fragment of each pixel writes its watches.
         vertexModule_ = createModule(gpu_, program_.vertexSpirv);
         fragmentModule_ = createModule(gpu_, program_.fragmentSpirv);
+        if (program_.tessellated()) {
+            hullModule_ = createModule(gpu_, program_.hullSpirv);
+            domainModule_ = createModule(gpu_, program_.domainSpirv);
+        }
         std::vector<uint32_t> early = program_.fragmentSpirv;
         twoPass_ = watching && addEarlyFragmentTests(early);
         if (twoPass_) fragmentEarlyModule_ = createModule(gpu_, early);
@@ -416,6 +434,8 @@ void Renderer::destroyAll() {
     if (lineDepthPipeline_) vkDestroyPipeline(device, lineDepthPipeline_, nullptr);
     if (vertexModule_) vkDestroyShaderModule(device, vertexModule_, nullptr);
     if (fragmentModule_) vkDestroyShaderModule(device, fragmentModule_, nullptr);
+    if (hullModule_) vkDestroyShaderModule(device, hullModule_, nullptr);
+    if (domainModule_) vkDestroyShaderModule(device, domainModule_, nullptr);
     if (fragmentEarlyModule_) vkDestroyShaderModule(device, fragmentEarlyModule_, nullptr);
     if (computeModule_) vkDestroyShaderModule(device, computeModule_, nullptr);
     if (pipelineLayout_) vkDestroyPipelineLayout(device, pipelineLayout_, nullptr);
@@ -433,6 +453,7 @@ void Renderer::destroyAll() {
     for (Image* im : {&color_, &depth_, &watchValues_, &watchMeta_}) gpu_.destroy(*im);
     pipeline_ = depthPipeline_ = linePipeline_ = lineDepthPipeline_ = VK_NULL_HANDLE;
     vertexModule_ = fragmentModule_ = fragmentEarlyModule_ = computeModule_ = VK_NULL_HANDLE;
+    hullModule_ = domainModule_ = VK_NULL_HANDLE;
     pipelineLayout_ = VK_NULL_HANDLE;
     descriptorPool_ = VK_NULL_HANDLE;
     sampler_ = clampSampler_ = VK_NULL_HANDLE;
@@ -464,14 +485,18 @@ bool Renderer::setWireframe(bool on) {
 
 VkPipeline Renderer::createPipeline(VkShaderModule fragment, VkCompareOp depthCompare,
                                     bool depthWrite, bool colorWrite, bool lines) {
-    VkPipelineShaderStageCreateInfo stages[2] = {};
-    stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = vertexModule_;
-    stages[0].pName = "main";
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = fragment;
-    stages[1].pName = "main";
+    std::vector<VkPipelineShaderStageCreateInfo> stages;
+    auto stage = [&](VkShaderStageFlagBits bit, VkShaderModule module) {
+        VkPipelineShaderStageCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        info.stage = bit;
+        info.module = module;
+        info.pName = "main";
+        stages.push_back(info);
+    };
+    stage(VK_SHADER_STAGE_VERTEX_BIT, vertexModule_);
+    if (hullModule_) stage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, hullModule_);
+    if (domainModule_) stage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, domainModule_);
+    stage(VK_SHADER_STAGE_FRAGMENT_BIT, fragment);
 
     VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vertexInput.vertexBindingDescriptionCount = (uint32_t)vertexBindings_.size();
@@ -480,7 +505,10 @@ VkPipeline Renderer::createPipeline(VkShaderModule fragment, VkCompareOp depthCo
     vertexInput.pVertexAttributeDescriptions = vertexAttributes_.data();
 
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    // With tessellation each triangle of the mesh is a patch for the hull shader.
+    assembly.topology = hullModule_ ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineTessellationStateCreateInfo tessellation{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
+    tessellation.patchControlPoints = program_.patchPoints;
 
     VkViewport viewport{0, 0, (float)settings_.width, (float)settings_.height, 0, 1};
     VkRect2D scissor{{0, 0}, {settings_.width, settings_.height}};
@@ -522,8 +550,9 @@ VkPipeline Renderer::createPipeline(VkShaderModule fragment, VkCompareOp depthCo
 
     VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     info.pNext = &rendering;
-    info.stageCount = 2;
-    info.pStages = stages;
+    info.stageCount = (uint32_t)stages.size();
+    info.pStages = stages.data();
+    if (hullModule_) info.pTessellationState = &tessellation;
     info.pVertexInputState = &vertexInput;
     info.pInputAssemblyState = &assembly;
     info.pViewportState = &viewportState;

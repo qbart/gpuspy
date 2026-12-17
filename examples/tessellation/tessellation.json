@@ -1,0 +1,26 @@
+// A plane of 8 by 8 segments, cut finer by a hull shader where the camera is
+// near; see tessellation.slang.
+//   gpuspy view examples/tessellation/tessellation.json    press W for the triangles
+{
+  "shader": "tessellation.slang",
+  "size": [768, 512],
+  "clearColor": [0.02, 0.02, 0.03, 1],
+  "frames": 240,
+
+  // Only 128 triangles: the hull shader makes the rest.
+  "mesh": { "shape": "plane", "size": [16, 16], "segments": 8 },
+
+  "camera": { "target": [0, 0, 0], "distance": 9, "yaw": 30, "pitch": 22, "fov": 45 },
+
+  "inputs": {
+    "scene.viewProj": "@viewProj",
+    "scene.model": "@model",
+    "scene.cameraPosition": "@cameraPosition",
+    "scene.time": "@time",
+
+    "detail.pixelsPerEdge": 12,
+    "detail.maxLevel": 32,
+    "detail.resolution": "@resolution",
+    "detail.waveHeight": 0.35
+  }
+}

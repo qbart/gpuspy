@@ -273,7 +273,7 @@ void describe(const ShaderProgram& program, bool gridShown = false) {
     printf("\nwatches:\n");
     for (auto& w : program.watches)
         printf("  line %-5u %s%s   (%s shader)\n", w.line, w.trigger ? "capture if: " : "", w.name.c_str(),
-               w.stage());
+               w.stage().c_str());
     if (program.watches.empty()) printf("  (none)\n");
 }
 
@@ -331,8 +331,9 @@ void printStats(const Frame& frame, const std::vector<WatchStats>& stats) {
         if (name.size() > 24) name = name.substr(0, 21) + "...";
         std::string bad = std::to_string(s.nanCount) + "/" + std::to_string(s.infCount);
         // A watch in a function that both the vertex and the fragment shader call.
-        const char* stage = watch.watch.vertex && watch.watch.fragment ? "both" : watch.watch.stage();
-        printf("  %-5u %-8s %-24s %-7s %8u  %-28s %-28s %-28s %s\n", watch.watch.line, stage, name.c_str(),
+        const uint32_t in = watch.watch.stages;
+        const std::string stage = (in & (in - 1)) ? "both" : watch.watch.stage();
+        printf("  %-5u %-8s %-24s %-7s %8u  %-28s %-28s %-28s %s\n", watch.watch.line, stage.c_str(), name.c_str(),
                typeName(watch).c_str(), s.covered, joined(s.min, s.finite, watch.components).c_str(),
                joined(s.max, s.finite, watch.components).c_str(),
                joined(s.mean, s.finite, watch.components).c_str(), bad.c_str());

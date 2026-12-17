@@ -60,33 +60,42 @@ struct VertexInput {
     uint32_t components = 1;
 };
 
+// The stages a shader can have, in the order they run.
+enum class Stage : uint32_t { Vertex, Hull, Domain, Fragment, Compute, Count };
+const char* stageName(Stage stage);
+
 struct Watch {
     std::string name;  // the watched expression, or the name given to WATCH_AS
     uint32_t line = 0;
     bool trigger = false; // declared with CAPTURE_IF
     uint32_t hash = 0;
     uint32_t layer = 0;   // layer of the watch images this value is written to
-    bool vertex = false;  // reached from the vertex shader: the value goes to the pixels
-                          // as more outputs of the vertex shader
-    bool fragment = false; // reached from the fragment shader. With both, a pixel has
-                           // the fragment shader's value where that ran the watch
-                           // (neither is set in a compute shader)
-    bool compute = false;  // in a compute shader
+    uint32_t stages = 0;  // bit (1 << stage) for every stage that reaches the watch
+    // Reached from the last stage before the fragment shader (the vertex
+    // shader, or the domain shader when there is one): the value goes to the
+    // pixels as more outputs of that stage. With `carried` and the fragment
+    // stage both, a pixel has the fragment shader's value where that ran the
+    // watch.
+    bool carried = false;
 
+    bool in(Stage stage) const { return stages & (1u << (uint32_t)stage); }
     // Where the watch runs: "vertex", "fragment", "vertex and fragment" (a
     // function both call), "compute", or "none" when nothing reaches it.
-    const char* stage() const {
-        return compute ? "compute" : vertex && fragment ? "vertex and fragment" : vertex ? "vertex"
-                                                                                : fragment ? "fragment" : "none";
-    }
+    std::string stage() const;
 };
 
-// Either a vertex and a fragment shader that draw a mesh, or a compute shader
-// that runs over a grid.
+// Either a vertex and a fragment shader that draw a mesh, with a hull and a
+// domain shader between them if it is tessellated, or a compute shader that
+// runs over a grid.
 struct ShaderProgram {
     std::string path;
     std::vector<uint32_t> vertexSpirv;
     std::vector<uint32_t> fragmentSpirv;
+    std::vector<uint32_t> hullSpirv, domainSpirv; // both or neither
+    bool tessellated() const { return !hullSpirv.empty(); }
+    uint32_t patchPoints = 3;           // control points of a patch the hull shader takes
+    std::string patchDomain;            // "tri", "quad" or "isoline"
+    Stage carrier = Stage::Vertex;      // the stage whose outputs go to the fragment shader
     std::vector<uint32_t> computeSpirv; // set instead of the two above for a compute shader
     uint32_t threads[3] = {1, 1, 1};    // its [numthreads]
     bool compute() const { return !computeSpirv.empty(); }
@@ -95,8 +104,8 @@ struct ShaderProgram {
     std::vector<Watch> watches;
     uint32_t spySet = 0;           // descriptor set of the watch images, if there are watches
     uint32_t colorOutputCount = 0;
-    uint32_t varyingLocations = 0; // locations the vertex shader outputs to, those that
-                                   // carry vertex-stage watches included
+    uint32_t varyingLocations = 0; // locations the carrier stage outputs to, those that
+                                   // carry its watches included
     bool columnMajor = false;
     std::vector<std::string> dependencies; // every source file the shader was built from
     std::string warnings;                  // compiler output of a successful build, if any

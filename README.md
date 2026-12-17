@@ -14,9 +14,9 @@ WATCH(n);                       // a picture and min/max/mean of n
 CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 ```
 
-- **Watch anything, in any stage.** `WATCH(x)` works in vertex, fragment and
-  compute shaders and in the functions they call, on floats, ints, uints,
-  bools and vectors of them.
+- **Watch anything.** `WATCH(x)` works in vertex, domain, fragment and compute
+  shaders and in the functions they call, on floats, ints, uints, bools and
+  vectors of them.
 - **A project is two text files.** A `.slang` shader and a `.json` file that
   says what to draw it on and where each input comes from: numbers, formulas,
   colours, textures, gradients, the output of another pass.
@@ -39,6 +39,7 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 - [Meshes](#meshes)
 - [Inputs](#inputs)
 - [Several passes](#several-passes)
+- [Tessellation](#tessellation)
 - [Compute shaders](#compute-shaders)
 
 ## A look around
@@ -65,10 +66,10 @@ Each is a folder under [`examples/`](examples) with a project file to open:
 | ![mesh](docs/example-mesh.png) | ![pulse](docs/example-pulse.png) | ![passes](docs/example-passes.png) | ![inputs](docs/example-inputs.png) |
 | A lit, textured sphere: the place to start. | An animation with a `CAPTURE_IF`. | Two passes: a scene, then an outline from its colour and depth. | Formulas, hex colours and gradients as inputs. |
 
-| [vertex](examples/vertex) | [compute](examples/compute) | [water](examples/water) |
-|:---:|:---:|:---:|
-| ![vertex](docs/example-vertex.png) | ![compute](docs/example-compute.png) | ![water](docs/example-water.png) |
-| Watches in the vertex shader. | A compute shader whose picture a second pass reads. | Waves on a plane of 300 by 300 segments, with a ripple texture. |
+| [vertex](examples/vertex) | [compute](examples/compute) | [water](examples/water) | [tessellation](examples/tessellation) |
+|:---:|:---:|:---:|:---:|
+| ![vertex](docs/example-vertex.png) | ![compute](docs/example-compute.png) | ![water](docs/example-water.png) | ![tessellation](docs/example-tessellation.png) |
+| Watches in the vertex shader. | A compute shader whose picture a second pass reads. | Waves on a plane of 300 by 300 segments, with a ripple texture. | A hull and a domain shader cut 128 triangles finer near the camera. |
 
 ## Build
 
@@ -199,7 +200,7 @@ JSON, with comments allowed. This one is shortened from `examples/water`:
 
 | Key | What it sets | Without it |
 |---|---|---|
-| `"shader"` | The `.slang` file, relative to the project file. | Required. |
+| `"shader"` | The `.slang` file, relative to the project file: a vertex and a fragment shader, with a hull and a domain shader for [tessellation](#tessellation), or a [compute shader](#compute-shaders). | Required. |
 | `"size"` | Width and height of the picture. | `[512, 512]` |
 | `"mesh"` | What is drawn, see [Meshes](#meshes). | `"sphere"` |
 | `"camera"` | `target`, `distance`, `yaw`, `pitch`, `fov` (degrees), `near`, `far`. | 3 away, yaw 30, pitch 20, fov 45 |
@@ -219,8 +220,9 @@ JSON, with comments allowed. This one is shortened from `examples/water`:
 ## Watches
 
 `WATCH(x)`, `WATCH_AS("name", x)` and `CAPTURE_IF(condition)` work in the
-fragment shader, in the vertex shader, in a compute shader and in the
-functions they call, on floats, ints, uints and bools and vectors of them.
+fragment shader, in the vertex shader, in the domain shader, in a compute
+shader and in the functions they call, on floats, ints, uints and bools and
+vectors of them.
 
 Every watch is a picture with one value per pixel:
 
@@ -231,6 +233,9 @@ Every watch is a picture with one value per pixel:
   culled or outside the picture are not seen, so a `CAPTURE_IF` there does not
   fire for them. Each watch takes two of the vertex shader's outputs, of which
   a device has 16 to 32 in all; gpuspy says so when they run out.
+- With [tessellation](#tessellation), the domain shader takes the vertex
+  shader's place in this: its watches are the ones carried to the pixels, and
+  the triangles are the small ones it is run for.
 - In a compute shader, a pixel is a cell of the grid the shader runs over (see
   below) and has the value of the thread whose id has that x and y.
 - In a loop the last pass through it wins, and a watch in a branch has a value
@@ -338,6 +343,27 @@ as a texture input (shortened from `examples/passes`):
 
 Settings outside `"passes"` apply to every pass unless it has its own. A pass
 can ask for another pass's built-in values: `"@scene.viewProj"`.
+
+## Tessellation
+
+A shader with a `[shader("hull")]` and a `[shader("domain")]` entry point
+between its vertex and its fragment shader is tessellated: every triangle of
+the mesh is a patch that the hull shader says how finely to cut, and the
+domain shader places each vertex that comes out. `examples/tessellation` cuts
+a plane of 128 triangles finer where the camera is near; press `W` in the
+window to see the triangles.
+
+![The tessellation example as wireframe: small triangles near the camera, larger ones far away](docs/window-tessellation.png)
+
+- The hull shader takes `InputPatch<..., 3>`: the three corners of a triangle
+  of the mesh. Its `[domain(...)]`, `[partitioning(...)]` and the rest are as
+  in any Slang or HLSL hull shader. `[outputtopology("triangle_cw")]` is the
+  winding that faces the camera with `"cull": "back"`.
+- Watches work in the domain and the fragment shader. In the vertex and the
+  hull shader of a tessellated shader they do not yet, and gpuspy says so;
+  the domain shader gets the control points and the patch constants as
+  inputs, so what the hull shader decided can be watched there.
+- The device has to support tessellation. MoltenVK on macOS is expected to.
 
 ## Compute shaders
 

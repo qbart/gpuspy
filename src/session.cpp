@@ -208,12 +208,13 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                     say("note    the compute shader has no RWTexture2D to write to, so the pass's picture "
                         "stays the clear colour");
             }
-            size_t vertexWatches = 0;
-            for (auto& watch : program.watches) vertexWatches += watch.vertex;
-            if (vertexWatches)
-                say("note    %zu of the watches %s in the vertex shader; %s shown where its triangles are "
+            size_t carried = 0;
+            for (auto& watch : program.watches) carried += watch.carried;
+            if (carried)
+                say("note    %zu of the watches %s in the %s shader; %s shown where its triangles are "
                     "visible, floats blended across each triangle, other values as its first vertex had them",
-                    vertexWatches, vertexWatches == 1 ? "is" : "are", vertexWatches == 1 ? "it is" : "each is");
+                    carried, carried == 1 ? "is" : "are", stageName(program.carrier),
+                    carried == 1 ? "it is" : "each is");
             if (!renderer.watchesVisibleFragmentOnly())
                 say("note    the shader writes depth, so each watch shows the last fragment drawn at a "
                        "pixel, not necessarily the visible one");

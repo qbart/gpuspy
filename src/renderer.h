@@ -171,6 +171,7 @@ private:
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkShaderModule vertexModule_ = VK_NULL_HANDLE, fragmentModule_ = VK_NULL_HANDLE;
+    VkShaderModule hullModule_ = VK_NULL_HANDLE, domainModule_ = VK_NULL_HANDLE; // with tessellation
     VkShaderModule fragmentEarlyModule_ = VK_NULL_HANDLE;
     VkShaderModule computeModule_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;        // the only pipeline, or the watch pass

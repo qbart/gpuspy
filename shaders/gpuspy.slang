@@ -20,7 +20,9 @@
 // A watch in the vertex shader (or a function it calls) shows the value as
 // the pixels receive it, and only where the triangle is visible: a float
 // blended across each triangle, the way any output of the vertex shader is;
-// an int, uint or bool as the triangle's first vertex had it.
+// an int, uint or bool as the triangle's first vertex had it. With
+// tessellation the same goes for the domain shader, whose triangles are the
+// small ones it is run for; the vertex and the hull shader then cannot watch.
 //
 // Limits for now: each watch keeps one value per pixel or cell, so inside a
 // loop the last iteration wins, and a watch in a branch only has a value
@@ -175,6 +177,8 @@ void gpuspyStore(uint keyHash, uint kind, uint components, float4 value)
     __stage_switch
     {
     case vertex:
+        gpuspyStoreVertex(keyHash, meta, value);
+    case domain:
         gpuspyStoreVertex(keyHash, meta, value);
     case fragment:
         gpuspyStoreLayer(gpuspyLayerOf(keyHash), meta, value);
