@@ -41,6 +41,27 @@ README). Not there yet:
 - **A third dimension.** The grid is x and y; threads with z above 0 run but
   keep no watches.
 
+## More shader stages
+
+A pass runs a vertex and a fragment shader, or a compute shader. The rest, in
+the order they are planned:
+
+1. **Tessellation** (hull and domain shader). The pass draws patches instead
+   of triangles. Watches in the domain shader work like those in the vertex
+   shader; those in the hull shader are per patch.
+2. **Ray queries.** Rays traced inside a fragment or compute shader, against
+   an acceleration structure gpuspy builds from a pass's mesh and hands over
+   as an input.
+3. **Geometry shader.** One more stage between the vertex and the fragment
+   shader, watched per vertex it emits.
+4. **Mesh and task shaders.** They read the mesh from buffers rather than
+   vertex inputs, so buffers as inputs come with them.
+5. **The ray tracing pipeline** (ray generation, closest hit, miss, any hit).
+   Every stage knows the pixel its ray was launched from, so a watch is kept
+   per pixel; with bounces the last one wins.
+
+MoltenVK on macOS is expected to run tessellation only.
+
 ## Meshes and textures
 
 - **Textures have no smaller versions of themselves (mipmaps).** A texture
