@@ -402,6 +402,7 @@ private:
     void destroyTiles();
     void buildTiles();
 
+    const Watch* watchOf(const Tile& tile) const;
     void pollFiles(double now);
     void followCanvas(double now);
     void reload(const std::vector<std::string>& changed);
@@ -777,7 +778,15 @@ void Viewer::buildTiles() {
         // Two watches with the same text are told apart by their order.
         std::map<std::string, int> seen;
         const auto& watches = pass.renderer->program().watches;
-        for (size_t w = 0; w < watches.size() && tiles_.size() < limit; w++) {
+        // The watches of each stage are listed together, in the order the
+        // stages run; within a stage, in the order of the code.
+        auto rank = [](const Watch& w) { return w.vertex && w.fragment ? 1 : w.vertex ? 0 : 2; };
+        std::vector<size_t> order(watches.size());
+        for (size_t w = 0; w < order.size(); w++) order[w] = w;
+        std::stable_sort(order.begin(), order.end(),
+                         [&](size_t a, size_t b) { return rank(watches[a]) < rank(watches[b]); });
+        for (size_t at = 0; at < order.size() && tiles_.size() < limit; at++) {
+            const size_t w = order[at];
             Tile tile;
             tile.pass = p;
             tile.watch = (int)w;
@@ -1193,18 +1202,47 @@ void Viewer::tileRow(size_t index) {
     ImGui::PopID();
 }
 
+// The watch a tile shows, or null for a colour output.
+const Watch* Viewer::watchOf(const Tile& tile) const {
+    const auto& watches = session_->passes[tile.pass].renderer->program().watches;
+    return tile.watch >= 0 && (size_t)tile.watch < watches.size() ? &watches[tile.watch] : nullptr;
+}
+
+std::string stageHeading(const Watch& watch) {
+    const std::string stage = watch.stage();
+    return stage == "none" ? "reached by no shader" : stage + " shader";
+}
+
 void Viewer::tileList() {
     if (!session_) {
         ImGui::TextDisabled("nothing loaded");
         return;
     }
+    // Two levels of groups, both of which fold: the render passes in the
+    // order they run, and in each the picture it draws, then the watches of
+    // each shader stage.
     size_t pass = SIZE_MAX;
+    std::string stage;
+    bool passOpen = true, stageOpen = true;
     for (size_t i = 0; i < tiles_.size(); i++) {
         if (tiles_[i].pass != pass) {
             pass = tiles_[i].pass;
-            if (session_->project.hasPassList) ImGui::SeparatorText(session_->passes[pass].pass->name.c_str());
+            stage.clear();
+            stageOpen = true;
+            const Pass& project = *session_->passes[pass].pass;
+            const std::string label = project.name + "   " + std::filesystem::path(project.shader).filename().string() +
+                                      "###pass" + std::to_string(pass);
+            passOpen = ImGui::CollapsingHeader(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen);
         }
-        tileRow(i);
+        if (!passOpen) continue;
+        if (const Watch* watch = watchOf(tiles_[i]); watch && stage != watch->stage()) {
+            stage = watch->stage();
+            const std::string label = stageHeading(*watch) + "###stage" + std::to_string(pass) + stage;
+            stageOpen = ImGui::TreeNodeEx(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen |
+                                                             ImGuiTreeNodeFlags_NoTreePushOnOpen |
+                                                             ImGuiTreeNodeFlags_SpanAvailWidth);
+        }
+        if (stageOpen) tileRow(i);
     }
 }
 
@@ -1750,8 +1788,19 @@ void Viewer::side() {
                 const uint8_t* c = probe.color;
                 ImGui::Text("%u  %u  %u  %u", c[0], c[1], c[2], c[3]);
             }
-            for (size_t w = 0; w < frame.watches.size(); w++) {
+            // In the order of the tiles: stage by stage.
+            std::string stage;
+            for (auto& listed : tiles_) {
+                if (listed.pass != tile->pass || listed.watch < 0 || (size_t)listed.watch >= frame.watches.size())
+                    continue;
+                const size_t w = (size_t)listed.watch;
                 const WatchResult& watch = frame.watches[w];
+                if (stage != watch.watch.stage()) {
+                    stage = watch.watch.stage();
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("%s", stageHeading(watch.watch).c_str());
+                }
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(((watch.watch.trigger ? "if " : "") + watch.watch.name).c_str());

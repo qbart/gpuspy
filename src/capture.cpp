@@ -284,6 +284,7 @@ void writeCapture(const std::string& directory, const Frame& frame,
         entry["name"] = watch.watch.name;
         entry["line"] = watch.watch.line;
         entry["trigger"] = watch.watch.trigger;
+        entry["stage"] = watch.watch.stage();
         entry["type"] = typeName(watch);
         entry["coveredPixels"] = s.covered;
         if (watch.kind == WatchKind::None) {

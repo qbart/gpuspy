@@ -71,6 +71,14 @@ struct Watch {
     bool fragment = false; // reached from the fragment shader. With both, a pixel has
                            // the fragment shader's value where that ran the watch
                            // (neither is set in a compute shader)
+    bool compute = false;  // in a compute shader
+
+    // Where the watch runs: "vertex", "fragment", "vertex and fragment" (a
+    // function both call), "compute", or "none" when nothing reaches it.
+    const char* stage() const {
+        return compute ? "compute" : vertex && fragment ? "vertex and fragment" : vertex ? "vertex"
+                                                                                : fragment ? "fragment" : "none";
+    }
 };
 
 // Either a vertex and a fragment shader that draw a mesh, or a compute shader

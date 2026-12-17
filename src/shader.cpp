@@ -584,6 +584,7 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
                 anyVertex = anyVertex || w.vertex;
             }
         }
+        for (auto& w : out.watches) w.compute = compute;
         if (!compute) original = interfaceOf(probe);
         if (anyVertex) {
             uint32_t next = 0;

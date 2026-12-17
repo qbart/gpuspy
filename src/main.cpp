@@ -272,8 +272,8 @@ void describe(const ShaderProgram& program, bool gridShown = false) {
 
     printf("\nwatches:\n");
     for (auto& w : program.watches)
-        printf("  line %-5u %s%s%s\n", w.line, w.trigger ? "capture if: " : "", w.name.c_str(),
-               w.vertex && w.fragment ? "   (vertex and fragment shader)" : w.vertex ? "   (vertex shader)" : "");
+        printf("  line %-5u %s%s   (%s shader)\n", w.line, w.trigger ? "capture if: " : "", w.name.c_str(),
+               w.stage());
     if (program.watches.empty()) printf("  (none)\n");
 }
 
@@ -322,15 +322,17 @@ struct RunOptions {
 
 void printStats(const Frame& frame, const std::vector<WatchStats>& stats) {
     if (!frame.watches.empty())
-        printf("  %-5s %-24s %-7s %8s  %-28s %-28s %-28s %s\n", "line", "watch", "type", "pixels", "min",
-               "max", "mean", "nan/inf");
+        printf("  %-5s %-8s %-24s %-7s %8s  %-28s %-28s %-28s %s\n", "line", "stage", "watch", "type", "pixels",
+               "min", "max", "mean", "nan/inf");
     for (size_t w = 0; w < frame.watches.size(); w++) {
         auto& watch = frame.watches[w];
         auto& s = stats[w];
         std::string name = (watch.watch.trigger ? "if " : "") + watch.watch.name;
         if (name.size() > 24) name = name.substr(0, 21) + "...";
         std::string bad = std::to_string(s.nanCount) + "/" + std::to_string(s.infCount);
-        printf("  %-5u %-24s %-7s %8u  %-28s %-28s %-28s %s\n", watch.watch.line, name.c_str(),
+        // A watch in a function that both the vertex and the fragment shader call.
+        const char* stage = watch.watch.vertex && watch.watch.fragment ? "both" : watch.watch.stage();
+        printf("  %-5u %-8s %-24s %-7s %8u  %-28s %-28s %-28s %s\n", watch.watch.line, stage, name.c_str(),
                typeName(watch).c_str(), s.covered, joined(s.min, s.finite, watch.components).c_str(),
                joined(s.max, s.finite, watch.components).c_str(),
                joined(s.mean, s.finite, watch.components).c_str(), bad.c_str());
