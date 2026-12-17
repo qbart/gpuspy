@@ -1,0 +1,35 @@
+// Two passes: "field" runs a compute shader over a grid and writes a picture,
+// "surface" draws a cube with that picture on it.
+//   gpuspy view examples/compute/compute.json
+{
+  "frames": 120,
+  "camera": { "distance": 3.6, "yaw": 35, "pitch": 25 },
+
+  "passes": [
+    {
+      // A pass whose shader has a [shader("compute")] entry point needs no
+      // mesh. It runs one thread for every cell of "size".
+      "name": "field",
+      "shader": "field.slang",
+      "size": [256, 256],
+      "inputs": {
+        "params.resolution": "@resolution",
+        "params.time": "@time",
+        "params.maxIterations": 96
+      }
+    },
+    {
+      "name": "surface",
+      "shader": "surface.slang",
+      "mesh": "cube",
+      "size": [512, 512],
+      "clearColor": [0.03, 0.03, 0.05, 1],
+      "model": { "spinY": 20 },
+      "inputs": {
+        "camera.viewProj": "@viewProj",
+        "camera.model": "@model",
+        "pattern": "field.color"   // the picture of the pass above
+      }
+    }
+  ]
+}

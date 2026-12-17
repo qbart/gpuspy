@@ -10,7 +10,6 @@ namespace {
 const VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
 const VkFormat kValuesFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
 const VkFormat kMetaFormat = VK_FORMAT_R32_UINT;
-const VkShaderStageFlags kStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
 // Layout of GpuspyParams in gpuspy.slang.
 struct SpyParams {
@@ -99,8 +98,11 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         const uint32_t width = settings_.width, height = settings_.height;
         const uint32_t layers = (uint32_t)program_.watches.size();
         const bool watching = layers > 0;
+        const bool compute = program_.compute();
+        stages_ = compute ? VK_SHADER_STAGE_COMPUTE_BIT
+                          : VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
-        if (program_.colorOutputCount != 1)
+        if (!compute && program_.colorOutputCount != 1)
             throw GpuError("the fragment shader must return exactly one colour (it returns " +
                            std::to_string(program_.colorOutputCount) + ")");
         if (layers > gpu_.properties.limits.maxImageArrayLayers)
@@ -117,11 +119,33 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                            "this device passes at most " + std::to_string(locations) +
                            " to the fragment shader; watch fewer values in the vertex shader at a time");
         }
-        for (auto& p : program_.params)
-            if (p.kind == ParamKind::Unsupported)
+        const ShaderParam* output = nullptr; // the image a compute shader writes its picture to
+        for (auto& p : program_.params) {
+            if (p.kind == ParamKind::Unsupported || (p.kind == ParamKind::StorageImage && !compute))
                 throw GpuError("shader parameter '" + p.name + "' of type '" + p.typeName +
                                "' is not supported yet (supported: ConstantBuffer, push constants, "
-                               "Texture2D, Sampler2D, SamplerState)");
+                               "Texture2D, Sampler2D, SamplerState, and in a compute shader one "
+                               "RWTexture2D of floats)");
+            if (p.kind != ParamKind::StorageImage) continue;
+            if (output)
+                throw GpuError("the compute shader has two images to write to, '" + output->name + "' and '" +
+                               p.name + "'; a pass has one output for now");
+            output = &p;
+        }
+        if (output) {
+            // The image has the format the shader names. A shader that names
+            // none takes what the pass asks for, sRGB excepted: that cannot
+            // be written to from a compute shader, and floats are the closest.
+            if (output->imageFormat == "rgba32f") settings_.colorFormat = ColorFormat::Rgba32f;
+            else if (output->imageFormat == "rgba8") settings_.colorFormat = ColorFormat::Rgba8;
+            else if (!output->imageFormat.empty())
+                throw GpuError("'" + output->name + "' is declared with [format(\"" + output->imageFormat +
+                               "\")]; gpuspy can make it rgba32f or rgba8, or leave the attribute out");
+            else if (!gpu_.storageWithoutFormat)
+                throw GpuError("this device needs '" + output->name + "' to name its format: write "
+                               "[format(\"rgba32f\")] or [format(\"rgba8\")] in front of it");
+        }
+        if (compute && settings_.colorFormat == ColorFormat::Rgba8Srgb) settings_.colorFormat = ColorFormat::Rgba32f;
 
         colorFormat_ = settings_.colorFormat == ColorFormat::Rgba8       ? VK_FORMAT_R8G8B8A8_UNORM
                        : settings_.colorFormat == ColorFormat::Rgba8Srgb ? VK_FORMAT_R8G8B8A8_SRGB
@@ -129,13 +153,19 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
 
         // Render targets. The buffers they are read back into are made by
         // the first read().
-        color_ = gpu_.createImage(width, height, 1, colorFormat_,
-                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                      VK_IMAGE_USAGE_SAMPLED_BIT, // later passes can read it
-                                  VK_IMAGE_ASPECT_COLOR_BIT, false);
-        depth_ = gpu_.createImage(width, height, 1, kDepthFormat,
-                                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                                  VK_IMAGE_ASPECT_DEPTH_BIT, false);
+        const VkImageUsageFlags readable = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                           VK_IMAGE_USAGE_SAMPLED_BIT; // later passes can read it
+        if (compute) {
+            color_ = gpu_.createImage(width, height, 1, colorFormat_,
+                                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | readable,
+                                      VK_IMAGE_ASPECT_COLOR_BIT, false);
+        } else {
+            color_ = gpu_.createImage(width, height, 1, colorFormat_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | readable,
+                                      VK_IMAGE_ASPECT_COLOR_BIT, false);
+            depth_ = gpu_.createImage(width, height, 1, kDepthFormat,
+                                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                      VK_IMAGE_ASPECT_DEPTH_BIT, false);
+        }
         if (watching) {
             VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -162,7 +192,7 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         std::vector<std::vector<VkDescriptorSetLayoutBinding>> bindings(setCount);
         std::map<VkDescriptorType, uint32_t> descriptorCounts;
         auto addBinding = [&](uint32_t set, uint32_t binding, VkDescriptorType type) {
-            bindings[set].push_back({binding, type, 1, kStages, nullptr});
+            bindings[set].push_back({binding, type, 1, stages_, nullptr});
             descriptorCounts[type]++;
         };
         for (auto& p : program_.params) {
@@ -178,6 +208,9 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                 break;
             case ParamKind::CombinedTexture:
                 addBinding(p.set, p.binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                break;
+            case ParamKind::StorageImage:
+                addBinding(p.set, p.binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
                 break;
             default:
                 break;
@@ -203,7 +236,7 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                 if (pushConstants_) throw GpuError("only one push constant block is supported");
                 pushConstants_ = &p;
             }
-        VkPushConstantRange pushRange{kStages, 0, 0};
+        VkPushConstantRange pushRange{stages_, 0, 0};
         if (pushConstants_) pushRange.size = (pushConstants_->size + 3) & ~3u;
         VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layoutInfo.setLayoutCount = (uint32_t)setLayouts_.size();
@@ -278,6 +311,15 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                 buffers_.push_back({&p, {}, std::vector<uint8_t>((p.size + 3) & ~3u, 0)});
             } else if (p.kind == ParamKind::Sampler) {
                 writeSamplerDescriptor(p, Wrap::Repeat);
+            } else if (p.kind == ParamKind::StorageImage) {
+                VkDescriptorImageInfo imageInfo{VK_NULL_HANDLE, color_.view, VK_IMAGE_LAYOUT_GENERAL};
+                VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                write.dstSet = sets_[p.set];
+                write.dstBinding = p.binding;
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                write.pImageInfo = &imageInfo;
+                vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
             } else {
                 writeTextureDescriptor(p, whiteTexture_.view, Wrap::Repeat);
             }
@@ -304,6 +346,12 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                 writes[2].pImageInfo = &metaInfo;
                 vkUpdateDescriptorSets(gpu_.device, 3, writes, 0, nullptr);
             }
+        }
+
+        if (compute) {
+            computeModule_ = createModule(gpu_, program_.computeSpirv);
+            createComputePipeline();
+            return;
         }
 
         // Vertex data: one buffer per mesh stream the shader reads.
@@ -370,6 +418,7 @@ void Renderer::destroyAll() {
     if (vertexModule_) vkDestroyShaderModule(device, vertexModule_, nullptr);
     if (fragmentModule_) vkDestroyShaderModule(device, fragmentModule_, nullptr);
     if (fragmentEarlyModule_) vkDestroyShaderModule(device, fragmentEarlyModule_, nullptr);
+    if (computeModule_) vkDestroyShaderModule(device, computeModule_, nullptr);
     if (pipelineLayout_) vkDestroyPipelineLayout(device, pipelineLayout_, nullptr);
     if (descriptorPool_) vkDestroyDescriptorPool(device, descriptorPool_, nullptr);
     for (auto layout : setLayouts_) vkDestroyDescriptorSetLayout(device, layout, nullptr);
@@ -384,7 +433,7 @@ void Renderer::destroyAll() {
         gpu_.destroy(*b);
     for (Image* im : {&color_, &depth_, &watchValues_, &watchMeta_}) gpu_.destroy(*im);
     pipeline_ = depthPipeline_ = VK_NULL_HANDLE;
-    vertexModule_ = fragmentModule_ = fragmentEarlyModule_ = VK_NULL_HANDLE;
+    vertexModule_ = fragmentModule_ = fragmentEarlyModule_ = computeModule_ = VK_NULL_HANDLE;
     pipelineLayout_ = VK_NULL_HANDLE;
     descriptorPool_ = VK_NULL_HANDLE;
     sampler_ = clampSampler_ = VK_NULL_HANDLE;
@@ -468,6 +517,17 @@ VkPipeline Renderer::createPipeline(VkShaderModule fragment, VkCompareOp depthCo
     check(vkCreateGraphicsPipelines(gpu_.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline),
           "creating the graphics pipeline");
     return pipeline;
+}
+
+void Renderer::createComputePipeline() {
+    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    info.stage.module = computeModule_;
+    info.stage.pName = "main";
+    info.layout = pipelineLayout_;
+    check(vkCreateComputePipelines(gpu_.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline_),
+          "creating the compute pipeline");
 }
 
 void Renderer::writeSamplerDescriptor(const ShaderParam& param, Wrap wrap) {
@@ -581,22 +641,62 @@ void Renderer::setTexture(const std::string& name, const Image& image, Wrap wrap
     }
 }
 
-void Renderer::draw(VkCommandBuffer cmd) {
-    const uint32_t width = settings_.width, height = settings_.height;
+void Renderer::clearWatches(VkCommandBuffer cmd) {
     const uint32_t layers = (uint32_t)program_.watches.size();
-    const bool watching = layers > 0;
+    if (!layers) return;
+    VkClearColorValue zero{};
+    VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+    for (Image* image : {&watchValues_, &watchMeta_}) {
+        transition(cmd, *image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        vkCmdClearColorImage(cmd, image->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+        transition(cmd, *image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+    }
+}
+
+void Renderer::drawCompute(VkCommandBuffer cmd) {
+    // The target starts each frame as the clear colour, like a drawn one:
+    // the shader need not write every cell.
+    VkClearColorValue clear{};
+    memcpy(clear.float32, settings_.clearColor, sizeof(float) * 4);
+    VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    transition(cmd, color_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    vkCmdClearColorImage(cmd, color_.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &whole);
+    transition(cmd, color_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+    clearWatches(cmd);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+    for (uint32_t i = 0; i < sets_.size(); i++)
+        if (sets_[i])
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, i, 1, &sets_[i], 0,
+                                    nullptr);
+    if (spySetEnabled_)
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, program_.spySet, 1,
+                                &spySetEnabled_, 0, nullptr);
+    if (pushConstants_)
+        for (auto& bp : buffers_)
+            if (bp.param == pushConstants_)
+                vkCmdPushConstants(cmd, pipelineLayout_, stages_, 0, (uint32_t)bp.bytes.size(), bp.bytes.data());
+    // One thread for every cell of the grid, in whole groups.
+    vkCmdDispatch(cmd, groupsX(), groupsY(), 1);
+
+    if (!program_.watches.empty()) {
+        transition(cmd, watchValues_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        transition(cmd, watchMeta_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+    }
+    transition(cmd, color_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+void Renderer::draw(VkCommandBuffer cmd) {
+    if (program_.compute()) {
+        drawCompute(cmd);
+        return;
+    }
+    const uint32_t width = settings_.width, height = settings_.height;
+    const bool watching = !program_.watches.empty();
 
     transition(cmd, color_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     transition(cmd, depth_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
-    if (watching) {
-        VkClearColorValue zero{};
-        VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
-        for (Image* image : {&watchValues_, &watchMeta_}) {
-            transition(cmd, *image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            vkCmdClearColorImage(cmd, image->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
-            transition(cmd, *image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-        }
-    }
+    clearWatches(cmd);
 
     VkRenderingAttachmentInfo colorAttachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     colorAttachment.imageView = color_.view;
@@ -630,7 +730,7 @@ void Renderer::draw(VkCommandBuffer cmd) {
     if (pushConstants_)
         for (auto& bp : buffers_)
             if (bp.param == pushConstants_)
-                vkCmdPushConstants(cmd, pipelineLayout_, kStages, 0, (uint32_t)bp.bytes.size(),
+                vkCmdPushConstants(cmd, pipelineLayout_, stages_, 0, (uint32_t)bp.bytes.size(),
                                    bp.bytes.data());
 
     auto draw = [&](VkPipeline pipeline, VkDescriptorSet spySet) {

@@ -98,6 +98,8 @@ struct SessionPass {
 
 // The lines `inspect` and a session print about a mesh.
 std::vector<std::string> describeMesh(const std::string& name, const MeshData& mesh);
+// The line they print about the grid a compute shader runs over.
+std::string describeCompute(const ShaderProgram& program, uint32_t width, uint32_t height);
 
 class Session {
 public:

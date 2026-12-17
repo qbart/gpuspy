@@ -14,14 +14,17 @@
 //   - the macros are used inside a module that is brought in with `import`,
 //     because macros do not cross module boundaries.
 //
+// In a compute shader a watch is kept for every cell of the grid the shader
+// runs over: x and y of SV_DispatchThreadID, as far as the pass's size goes.
+//
 // A watch in the vertex shader (or a function it calls) shows the value as
 // the pixels receive it, and only where the triangle is visible: a float
 // blended across each triangle, the way any output of the vertex shader is;
 // an int, uint or bool as the triangle's first vertex had it.
 //
-// Limits for now: each watch keeps one value per pixel, so inside a loop the
-// last iteration wins, and a watch in a branch only has a value where the
-// branch ran.
+// Limits for now: each watch keeps one value per pixel or cell, so inside a
+// loop the last iteration wins, and a watch in a branch only has a value
+// where the branch ran.
 
 #ifndef GPUSPY_SLANG
 #define GPUSPY_SLANG
@@ -84,6 +87,28 @@ void gpuspyStoreLayer(uint layer, uint meta, float4 value)
     if (gpuspy_params.enabled == 0) return;
     if (layer >= gpuspy_params.layerCount) return;
     int3 at = int3(int2(gpuspyFragCoord().xy), int(layer));
+    gpuspy_values[at] = value;
+    gpuspy_meta[at]   = meta;
+}
+
+// A compute shader has no pixels; its watches are kept per cell of the grid
+// it runs over, the cell being x and y of the thread's id. Threads with
+// another z than 0 would share a cell with one that has, so they keep none.
+[require(compute)]
+uint3 gpuspyThreadId()
+{
+    return spirv_asm { result:$$uint3 = OpLoad builtin(GlobalInvocationId:uint3); };
+}
+
+void gpuspyStoreCell(uint layer, uint meta, float4 value)
+{
+    if (layer >= gpuspy_params.layerCount) return;
+    uint3 id = gpuspyThreadId();
+    // Groups of threads can reach past the edge of the grid.
+    uint width, height, layers;
+    gpuspy_values.GetDimensions(width, height, layers);
+    if (id.x >= width || id.y >= height || id.z != 0) return;
+    int3 at = int3(int2(id.xy), int(layer));
     gpuspy_values[at] = value;
     gpuspy_meta[at]   = meta;
 }
@@ -153,6 +178,8 @@ void gpuspyStore(uint keyHash, uint kind, uint components, float4 value)
         gpuspyStoreVertex(keyHash, meta, value);
     case fragment:
         gpuspyStoreLayer(gpuspyLayerOf(keyHash), meta, value);
+    case compute:
+        gpuspyStoreCell(gpuspyLayerOf(keyHash), meta, value);
     }
 #endif
 }

@@ -16,6 +16,20 @@ std::vector<std::string> describeMesh(const std::string& name, const MeshData& m
     return lines;
 }
 
+std::string describeCompute(const ShaderProgram& program, uint32_t width, uint32_t height) {
+    const uint32_t* t = program.threads;
+    const uint32_t groupsX = (width + t[0] - 1) / t[0], groupsY = (height + t[1] - 1) / t[1];
+    char text[512];
+    int length = snprintf(text, sizeof text, "compute %ux%u cells in %ux%u groups of %ux%ux%u threads", width,
+                          height, groupsX, groupsY, t[0], t[1], t[2]);
+    const uint32_t ranX = groupsX * t[0], ranY = groupsY * t[1];
+    if (ranX != width || ranY != height || t[2] != 1)
+        snprintf(text + length, sizeof text - (size_t)length,
+                 "; the threads cover %ux%ux%u, and only those inside the grid%s keep watches", ranX, ranY, t[2],
+                 t[2] != 1 ? " with z = 0" : "");
+    return text;
+}
+
 Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                  std::vector<std::string>& files, const Reporter& reporter, Readback readback) {
     auto say = [&](const char* format, ...) {
@@ -78,10 +92,14 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
             say("shader  %s", pass.shader.c_str());
             if (passList) say("target  %ux%u", pass.render.width, pass.render.height);
             else say("target  %ux%u, %u frame%s", pass.render.width, pass.render.height, project.frames, plural);
-            MeshData mesh = loadPassMesh(pass);
-            for (auto& line : describeMesh(pass.mesh, mesh)) say("%s", line.c_str());
+            MeshData mesh;
+            if (!program.compute()) {
+                mesh = loadPassMesh(pass);
+                for (auto& line : describeMesh(pass.mesh, mesh)) say("%s", line.c_str());
+            }
             state.renderer = std::make_unique<Renderer>(gpu, program, mesh, pass.render);
             Renderer& renderer = *state.renderer;
+            if (program.compute()) say("%s", describeCompute(program, pass.render.width, pass.render.height).c_str());
 
             std::set<std::string> bound;
             for (auto& input : pass.inputs) {
@@ -113,6 +131,9 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                                                      "\" is not rendered yet at this point; a pass can "
                                                      "only read passes listed above it");
                         const Renderer& earlier = *passes[source].renderer;
+                        if (depth && earlier.compute())
+                            throw std::runtime_error(quoted + ": the pass \"" + from + "\" runs a compute shader, "
+                                                     "which has no depth; its picture is \"" + from + ".color\"");
                         renderer.setTexture(input.path, depth ? earlier.depthTarget() : earlier.colorTarget(),
                                             input.wrap);
                     } else if (!from.empty()) {
@@ -122,6 +143,9 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                         renderer.setTexture(input.path, loadTexture(project, input), input.wrap);
                     }
                     state.textureNames[input.path] = input.describe();
+                } else if (param && param->kind == ParamKind::StorageImage) {
+                    throw std::runtime_error(quoted + " is the image the compute shader writes to, which is "
+                                             "the pass's own picture; it takes no input");
                 } else if (param && param->kind == ParamKind::Sampler) {
                     if (input.text != "repeat" && input.text != "clamp")
                         throw std::runtime_error(quoted + " is a SamplerState; give it \"repeat\" or \"clamp\"");
@@ -174,6 +198,13 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                         say("note    %s (%s) has no input and stays zero", f.path.c_str(), f.typeName().c_str());
                 if ((p.kind == ParamKind::Texture || p.kind == ParamKind::CombinedTexture) && !bound.count(p.name))
                     say("note    texture %s has no input and is white", p.name.c_str());
+            }
+            if (program.compute()) {
+                bool writes = false;
+                for (auto& p : program.params) writes = writes || p.kind == ParamKind::StorageImage;
+                if (!writes)
+                    say("note    the compute shader has no RWTexture2D to write to, so the pass's picture "
+                        "stays the clear colour");
             }
             size_t vertexWatches = 0;
             for (auto& watch : program.watches) vertexWatches += watch.vertex;

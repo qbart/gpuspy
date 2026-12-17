@@ -36,6 +36,7 @@ enum class ParamKind {
     Texture,         // Texture2D
     Sampler,         // SamplerState
     CombinedTexture, // Sampler2D
+    StorageImage,    // RWTexture2D of floats: what a compute shader writes its picture to
     Unsupported,
 };
 
@@ -47,6 +48,7 @@ struct ShaderParam {
     uint32_t binding = 0;
     uint32_t size = 0;                // bytes, for buffers
     std::vector<UniformField> fields; // for buffers
+    std::string imageFormat;          // storage images: the [format("...")] given, "" if none
 };
 
 struct VertexInput {
@@ -68,12 +70,18 @@ struct Watch {
                           // as more outputs of the vertex shader
     bool fragment = false; // reached from the fragment shader. With both, a pixel has
                            // the fragment shader's value where that ran the watch
+                           // (neither is set in a compute shader)
 };
 
+// Either a vertex and a fragment shader that draw a mesh, or a compute shader
+// that runs over a grid.
 struct ShaderProgram {
     std::string path;
     std::vector<uint32_t> vertexSpirv;
     std::vector<uint32_t> fragmentSpirv;
+    std::vector<uint32_t> computeSpirv; // set instead of the two above for a compute shader
+    uint32_t threads[3] = {1, 1, 1};    // its [numthreads]
+    bool compute() const { return !computeSpirv.empty(); }
     std::vector<ShaderParam> params;
     std::vector<VertexInput> vertexInputs;
     std::vector<Watch> watches;

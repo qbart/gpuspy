@@ -24,7 +24,21 @@ Things known to be worth doing, not yet done.
   catch. Seeing those needs the values kept per vertex (a storage buffer
   written by the vertex shader) and statistics over vertices next to those
   over pixels.
-- **Compute shaders.** Only the vertex and the fragment stage can watch.
+
+## Compute shaders
+
+A pass can run a compute shader over a grid and write one picture (see the
+README). Not there yet:
+
+- **Buffers.** `RWStructuredBuffer` and friends, for particles and the like,
+  with watches shown per element rather than per cell.
+- **State from the frame before.** A simulation needs last frame's result as
+  this frame's input. Today any frame can be rendered at any time because it
+  depends on its number alone; with state, frame N needs every frame before it.
+- **More than one image, other formats.** One `RWTexture2D` of floats per
+  pass, rgba32f or rgba8.
+- **A third dimension.** The grid is x and y; threads with z above 0 run but
+  keep no watches.
 
 ## Looked at and left alone
 

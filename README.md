@@ -50,15 +50,16 @@ to the project file; "Copy as JSON" puts them on the clipboard in its format.
 A project file names the shader, the mesh it is drawn on (built-in, `.obj`,
 `.gltf` or `.glb`) and where each shader input gets its value. It can also list
 several passes, where a later pass reads the colour or depth of an earlier one.
+A pass can also run a compute shader instead of drawing a mesh.
 See `examples/` for a single shader (`mesh`), an animated one with a capture
-trigger (`pulse`), two passes (`passes`), the kinds of input values (`inputs`)
-and watches in the vertex shader (`vertex`).
+trigger (`pulse`), two passes (`passes`), the kinds of input values (`inputs`),
+watches in the vertex shader (`vertex`) and a compute shader (`compute`).
 
 ### Watches
 
 `WATCH(x)`, `WATCH_AS("name", x)` and `CAPTURE_IF(condition)` work in the
-fragment shader, in the vertex shader and in the functions they call, on
-floats, ints, uints and bools and vectors of them.
+fragment shader, in the vertex shader, in a compute shader and in the
+functions they call, on floats, ints, uints and bools and vectors of them.
 
 Every watch is a picture with one value per pixel:
 
@@ -69,11 +70,49 @@ Every watch is a picture with one value per pixel:
   culled or outside the picture are not seen, so a `CAPTURE_IF` there does not
   fire for them. Each watch takes two of the vertex shader's outputs, of which
   a device has 16 to 32 in all; gpuspy says so when they run out.
+- In a compute shader, a pixel is a cell of the grid the shader runs over (see
+  below) and has the value of the thread whose id has that x and y.
 - In a loop the last pass through it wins, and a watch in a branch has a value
   only where the branch ran.
 
 `gpuspy inspect` lists the watches of a shader and marks those in the vertex
 shader.
+
+### Compute shaders
+
+A pass whose shader has a `[shader("compute")]` entry point, and no vertex or
+fragment one, runs that instead of drawing a mesh:
+
+```slang
+struct Params { float2 resolution; };
+ConstantBuffer<Params> params;   // "params.resolution": "@resolution"
+RWTexture2D<float4> result;      // the pass's picture
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void computeMain(uint3 id : SV_DispatchThreadID)
+{
+    float2 uv = (float2(id.xy) + 0.5) / params.resolution;
+    WATCH(uv);
+    result[id.xy] = float4(uv, 0, 1);
+}
+```
+
+- The shader runs one thread for every cell of the pass's `"size"`, in as many
+  whole groups as that takes: `id.xy` is the cell. With a size that is no
+  multiple of the group size, the last groups reach past the edge; return
+  early there, as `examples/compute` does. Their watches are dropped anyway.
+- The `RWTexture2D` of floats the shader declares is the pass's picture. It
+  starts every frame as the `"clearColor"`, and later passes read it as
+  `"<pass>.color"`. It is `rgba32f` unless the project says
+  `"colorFormat": "rgba8"` or the shader gives it a `[format("rgba8")]`. A
+  pass has one such image, and no depth.
+- Values, textures and samplers get their inputs like in any other shader
+  (sample textures with `SampleLevel`; plain `Sample` is only valid in a
+  fragment shader). `"mesh"`, `"camera"`, `"model"` and `"cull"` mean nothing
+  to it.
+- Nothing is kept from one frame to the next: every frame starts from the
+  inputs alone, like everywhere in gpuspy.
 
 ### Inputs
 

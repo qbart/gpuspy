@@ -60,6 +60,7 @@ public:
     std::string deviceName;
     bool softwareDevice = false;
     uint32_t timestampBits = 0; // of the queue's timestamps; 0 when it has none
+    bool storageWithoutFormat = false; // shaders may use an RWTexture2D that names no format
     bool validationEnabled = false;
     uint32_t validationErrors = 0; // messages of severity "error" seen so far
 

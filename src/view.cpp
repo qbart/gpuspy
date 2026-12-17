@@ -1098,7 +1098,7 @@ void Viewer::tileRow(size_t index) {
     if (tile.watch < 0) {
         put(text, "color");
         put(dim, std::to_string(tile.picture.image.width) + " x " + std::to_string(tile.picture.image.height));
-        put(dim, formatName(pass.pass->render.colorFormat));
+        put(dim, formatName(pass.renderer->settings().colorFormat));
     } else if ((size_t)tile.watch < pass.frame.watches.size()) {
         const WatchResult& watch = pass.frame.watches[tile.watch];
         const WatchStats& stats = pass.stats[tile.watch];

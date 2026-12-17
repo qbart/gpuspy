@@ -82,6 +82,7 @@ const char* kindLabel(ParamKind kind) {
     case ParamKind::Texture: return "Texture2D";
     case ParamKind::Sampler: return "SamplerState";
     case ParamKind::CombinedTexture: return "Sampler2D";
+    case ParamKind::StorageImage: return "RWTexture2D";
     default: return "unsupported";
     }
 }
@@ -222,7 +223,8 @@ int newProject(const std::string& directory) {
 }
 
 // Lists what a shader needs from the project file and what it watches.
-void describe(const ShaderProgram& program) {
+// `gridShown`: the line about a compute shader's grid is already printed.
+void describe(const ShaderProgram& program, bool gridShown = false) {
     printf("\nvalues (set in the project file under \"inputs\"):\n");
     bool any = false;
     for (auto& p : program.params) {
@@ -242,21 +244,28 @@ void describe(const ShaderProgram& program) {
     any = false;
     for (auto& p : program.params) {
         if (p.kind == ParamKind::UniformBuffer || p.kind == ParamKind::PushConstants) continue;
-        printf("  %-30s %-12s set %u binding %u\n", p.name.c_str(),
+        printf("  %-30s %-12s set %u binding %u%s\n", p.name.c_str(),
                p.kind == ParamKind::Unsupported ? ("unsupported: " + p.typeName).c_str() : kindLabel(p.kind),
-               p.set, p.binding);
+               p.set, p.binding,
+               p.kind == ParamKind::StorageImage ? "   (the pass's picture; takes no input)" : "");
         any = true;
     }
     if (!any) printf("  (none)\n");
 
-    printf("\nvertex inputs:\n");
-    for (auto& v : program.vertexInputs) {
-        std::string stream = guessStream(v.name, v.semantic, v.semanticIndex);
-        std::string type = v.components > 1 ? "float" + std::to_string(v.components) : "float";
-        printf("  location %u  %-20s %-7s -> %s\n", v.location, v.name.c_str(), type.c_str(),
-               stream.empty() ? "(no automatic match, map it under \"vertex\")" : stream.c_str());
+    if (program.compute()) {
+        if (!gridShown)
+            printf("\ncompute shader: groups of %ux%ux%u threads, one thread for each cell of the pass's "
+                   "\"size\"\n", program.threads[0], program.threads[1], program.threads[2]);
+    } else {
+        printf("\nvertex inputs:\n");
+        for (auto& v : program.vertexInputs) {
+            std::string stream = guessStream(v.name, v.semantic, v.semanticIndex);
+            std::string type = v.components > 1 ? "float" + std::to_string(v.components) : "float";
+            printf("  location %u  %-20s %-7s -> %s\n", v.location, v.name.c_str(), type.c_str(),
+                   stream.empty() ? "(no automatic match, map it under \"vertex\")" : stream.c_str());
+        }
+        if (program.vertexInputs.empty()) printf("  (none)\n");
     }
-    if (program.vertexInputs.empty()) printf("  (none)\n");
 
     printf("\nwatches:\n");
     for (auto& w : program.watches)
@@ -278,8 +287,11 @@ int inspect(const std::string& path) {
             if (!program.warnings.empty()) fprintf(stderr, "%s", program.warnings.c_str());
             if (passList) printf("%s==== pass %s ====\n", &pass == &project.passes[0] ? "" : "\n", pass.name.c_str());
             printf("shader  %s\n", pass.shader.c_str());
-            printMesh(pass.mesh, loadPassMesh(pass));
-            describe(program);
+            if (program.compute())
+                printf("%s\n", describeCompute(program, pass.render.width, pass.render.height).c_str());
+            else
+                printMesh(pass.mesh, loadPassMesh(pass));
+            describe(program, true);
         }
     } else {
         ShaderProgram program = compiler.compile(path, {});

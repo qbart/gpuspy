@@ -173,6 +173,12 @@ Gpu::Gpu(const GpuOptions& options) {
     f13.pNext = &f11;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.features.fragmentStoresAndAtomics = VK_TRUE;
+    // An RWTexture2D that names no format, which is how a compute shader
+    // usually declares the image it writes to. Slang asks for both.
+    storageWithoutFormat = has.features.shaderStorageImageWriteWithoutFormat &&
+                           has.features.shaderStorageImageReadWithoutFormat;
+    f2.features.shaderStorageImageWriteWithoutFormat = storageWithoutFormat;
+    f2.features.shaderStorageImageReadWithoutFormat = storageWithoutFormat;
     f2.pNext = &f13;
 
     VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};

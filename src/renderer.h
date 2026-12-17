@@ -1,5 +1,6 @@
-// One pass: renders one shader on one mesh into an offscreen target and reads
-// back the colour image and every watched value.
+// One pass: renders one shader on one mesh into an offscreen target, or runs
+// one compute shader over a grid of the target's size, and reads back the
+// colour image and every watched value.
 #pragma once
 #include "gpu.h"
 #include "mesh.h"
@@ -25,6 +26,8 @@ enum class ColorFormat { Rgba8, Rgba8Srgb, Rgba32f };
 
 struct RenderSettings {
     uint32_t width = 512, height = 512;
+    // A compute shader cannot write to an sRGB image: its target is rgba32f
+    // unless this says rgba8, or the shader's RWTexture2D names a format.
     ColorFormat colorFormat = ColorFormat::Rgba8Srgb;
     CullMode cull = CullMode::Back;
     float clearColor[4] = {0, 0, 0, 1};
@@ -62,6 +65,7 @@ struct PixelProbe {
 
 class Renderer {
 public:
+    // `mesh` is not looked at for a compute shader.
     Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
              const RenderSettings& settings);
     ~Renderer();
@@ -82,16 +86,23 @@ public:
     // Chooses how a SamplerState wraps. Every sampler filters linearly.
     void setSampler(const std::string& name, Wrap wrap);
 
-    // What draw() draws into. After draw() both can be sampled.
+    // What draw() draws into. After draw() both can be sampled. A compute
+    // shader has no depth target; its colour target is the RWTexture2D it
+    // writes to.
     const Image& colorTarget() const { return color_; }
     const Image& depthTarget() const { return depth_; }
+    bool compute() const { return program_.compute(); }
+    // How many groups of threads draw() runs along x and y.
+    uint32_t groupsX() const { return (settings_.width + program_.threads[0] - 1) / program_.threads[0]; }
+    uint32_t groupsY() const { return (settings_.height + program_.threads[1] - 1) / program_.threads[1]; }
     const ShaderProgram& program() const { return program_; }
 
     // Each of these records commands and leaves submitting them to the caller,
     // so that a whole frame, all its passes included, can go to the GPU at once.
     //
-    // draw() renders the frame and leaves it on the GPU: the colour and depth
-    // targets readable as textures, the watch images in the GENERAL layout.
+    // draw() renders the frame (or runs the compute shader) and leaves it on
+    // the GPU: the colour and depth targets readable as textures, the watch
+    // images in the GENERAL layout.
     void draw(VkCommandBuffer cmd);
     // Copies the frame drawn last to the CPU, every pixel of every watch.
     // frame() returns the copy once the commands have run.
@@ -109,11 +120,14 @@ public:
     // 0 where the watch did not run.
     const Image& watchValues() const { return watchValues_; }
     const Image& watchMeta() const { return watchMeta_; }
+    // As asked for, except for the colour format of a compute shader's target.
     const RenderSettings& settings() const { return settings_; }
 
     // False when the shader writes depth itself. Watches then record the last
     // fragment drawn at each pixel rather than the visible one.
-    bool watchesVisibleFragmentOnly() const { return twoPass_ || program_.watches.empty(); }
+    bool watchesVisibleFragmentOnly() const {
+        return twoPass_ || program_.watches.empty() || program_.compute();
+    }
 
 private:
     struct BufferParam {
@@ -124,6 +138,9 @@ private:
 
     VkPipeline createPipeline(VkShaderModule fragment, VkCompareOp depthCompare, bool depthWrite,
                               bool colorWrite);
+    void createComputePipeline();
+    void drawCompute(VkCommandBuffer cmd);
+    void clearWatches(VkCommandBuffer cmd);
     void writeTextureDescriptor(const ShaderParam& param, VkImageView view, Wrap wrap);
     void writeSamplerDescriptor(const ShaderParam& param, Wrap wrap);
     void destroyAll();
@@ -132,6 +149,7 @@ private:
     ShaderProgram program_;
     RenderSettings settings_;
     VkFormat colorFormat_ = VK_FORMAT_UNDEFINED;
+    VkShaderStageFlags stages_ = 0;       // the stages the shader's inputs are for
 
     Image color_, depth_, watchValues_, watchMeta_;
     Buffer colorReadback_, valuesReadback_, metaReadback_; // made by the first copyFrame()
@@ -146,6 +164,7 @@ private:
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkShaderModule vertexModule_ = VK_NULL_HANDLE, fragmentModule_ = VK_NULL_HANDLE;
     VkShaderModule fragmentEarlyModule_ = VK_NULL_HANDLE;
+    VkShaderModule computeModule_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;        // the only pipeline, or the watch pass
     VkPipeline depthPipeline_ = VK_NULL_HANDLE;   // depth pre-pass when watching
     bool twoPass_ = false;

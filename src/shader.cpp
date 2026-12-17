@@ -61,10 +61,12 @@ struct Build {
     slang::ProgramLayout* layout = nullptr;
     int vertexIndex = -1;
     int fragmentIndex = -1;
+    int computeIndex = -1; // set, and the two above not, for a compute shader
     std::string diagnostics;
 };
 
-// The entry points used are the first of each stage, or those named.
+// The entry points used are the first of each stage, or those named. A file
+// with a compute entry point and no vertex or fragment one is a compute shader.
 Build build(slang::IGlobalSession* global, const std::string& path, const std::string& source,
             const CompileOptions& options,
             const std::vector<std::pair<std::string, std::string>>& macros,
@@ -149,10 +151,15 @@ Build build(slang::IGlobalSession* global, const std::string& path, const std::s
         auto wanted = [&](const std::string& asked) { return asked.empty() || asked == name; };
         if (stage == SLANG_STAGE_VERTEX && b.vertexIndex < 0 && wanted(vertexName)) b.vertexIndex = (int)i;
         if (stage == SLANG_STAGE_FRAGMENT && b.fragmentIndex < 0 && wanted(fragmentName)) b.fragmentIndex = (int)i;
+        if (stage == SLANG_STAGE_COMPUTE && b.computeIndex < 0) b.computeIndex = (int)i;
     }
-    if (b.vertexIndex < 0 || b.fragmentIndex < 0)
-        throw CompileError(path + ": needs one [shader(\"vertex\")] and one "
-                                  "[shader(\"fragment\")] entry point");
+    if (b.computeIndex >= 0 && (b.vertexIndex >= 0 || b.fragmentIndex >= 0))
+        throw CompileError(path + ": has a [shader(\"compute\")] entry point next to a vertex or fragment "
+                                  "one; a pass runs either a compute shader or a vertex and a fragment "
+                                  "shader, so give the compute shader a file and a pass of its own");
+    if (b.computeIndex < 0 && (b.vertexIndex < 0 || b.fragmentIndex < 0))
+        throw CompileError(path + ": needs one [shader(\"vertex\")] and one [shader(\"fragment\")] "
+                                  "entry point, or one [shader(\"compute\")]");
     return b;
 }
 
@@ -410,6 +417,26 @@ std::string withoutEntryPoints(const std::string& source) {
     return out;
 }
 
+// A float, or a vector of them: what an RWTexture2D must hold to be a picture.
+bool isFloatTexel(slang::TypeReflection* type) {
+    if (!type) return false;
+    if (type->getKind() == slang::TypeReflection::Kind::Vector) type = type->getElementType();
+    return type && type->getKind() == slang::TypeReflection::Kind::Scalar &&
+           type->getScalarType() == slang::TypeReflection::Float32;
+}
+
+// The name a [format("...")] attribute gives a format; "" for none given.
+std::string imageFormatName(SlangImageFormat format) {
+    if (format == SLANG_IMAGE_FORMAT_unknown) return {};
+    switch (format) {
+#define SLANG_FORMAT(NAME, DESC) \
+    case SLANG_IMAGE_FORMAT_##NAME: return #NAME;
+#include <slang-image-format-defs.h>
+#undef SLANG_FORMAT
+    default: return "unknown";
+    }
+}
+
 bool isInternal(const char* name) {
     return name && std::string(name).rfind("gpuspy_", 0) == 0;
 }
@@ -453,9 +480,9 @@ ShaderProgram Compiler::compile(const std::string& path, const CompileOptions& o
         // Slang reports a watch in a stage that cannot have one in terms of
         // the helper functions; say what it means for the user.
         std::string message = e.what();
-        if (message.find("gpuspyFragCoord") != std::string::npos)
-            message += "\ngpuspy: WATCH, WATCH_AS and CAPTURE_IF can only be used in the vertex and "
-                       "the fragment shader (and functions they call).";
+        if (message.find("gpuspyFragCoord") != std::string::npos || message.find("gpuspyThreadId") != std::string::npos)
+            message += "\ngpuspy: WATCH, WATCH_AS and CAPTURE_IF can only be used in a vertex, fragment or "
+                       "compute shader (and functions it calls).";
         throw CompileError(message);
     }
 }
@@ -547,7 +574,8 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
         // A watch leaves its key in the code of each stage that reaches it
         // in this build (see gpuspyStore).
         bool anyVertex = false;
-        if (!out.watches.empty()) {
+        const bool compute = probe.computeIndex >= 0;
+        if (!out.watches.empty() && !compute) {
             const std::vector<uint32_t> inVertex = constantsOf(spirvOf(probe, probe.vertexIndex));
             const std::vector<uint32_t> inFragment = constantsOf(spirvOf(probe, probe.fragmentIndex));
             for (auto& w : out.watches) {
@@ -556,7 +584,7 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
                 anyVertex = anyVertex || w.vertex;
             }
         }
-        original = interfaceOf(probe);
+        if (!compute) original = interfaceOf(probe);
         if (anyVertex) {
             uint32_t next = 0;
             for (uint32_t location : original.vertexOut) next = std::max(next, location + 1);
@@ -643,8 +671,16 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
         out.varyingLocations = wrapperLocation + vertexWatches * 2 + (vertexWatches + 3) / 4;
     }
 
-    out.vertexSpirv = spirvOf(b, b.vertexIndex);
-    out.fragmentSpirv = spirvOf(b, b.fragmentIndex);
+    const bool compute = b.computeIndex >= 0;
+    if (compute) {
+        out.computeSpirv = spirvOf(b, b.computeIndex);
+        SlangUInt threads[3] = {1, 1, 1};
+        b.layout->getEntryPointByIndex(b.computeIndex)->getComputeThreadGroupSize(3, threads);
+        for (int i = 0; i < 3; i++) out.threads[i] = (uint32_t)std::max<SlangUInt>(threads[i], 1);
+    } else {
+        out.vertexSpirv = spirvOf(b, b.vertexIndex);
+        out.fragmentSpirv = spirvOf(b, b.fragmentIndex);
+    }
 
     using Kind = slang::TypeReflection::Kind;
     using Category = slang::ParameterCategory;
@@ -655,7 +691,8 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
 
         ShaderParam param;
         param.name = p->getName() ? p->getName() : "";
-        param.typeName = type->getName() ? type->getName() : "";
+        param.typeName = fullName(type->getType());
+        if (param.typeName.empty()) param.typeName = type->getName() ? type->getName() : "";
         Category category = p->getCategory();
 
         if (type->getKind() == Kind::ConstantBuffer &&
@@ -674,9 +711,14 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
             SlangResourceShape shape = type->getResourceShape();
             bool plain2D = (shape & ~SLANG_TEXTURE_COMBINED_FLAG) == SLANG_TEXTURE_2D;
             bool readOnly = type->getResourceAccess() == SLANG_RESOURCE_ACCESS_READ;
-            if (plain2D && readOnly)
+            if (plain2D && readOnly) {
                 param.kind = (shape & SLANG_TEXTURE_COMBINED_FLAG) ? ParamKind::CombinedTexture
                                                                    : ParamKind::Texture;
+            } else if (shape == SLANG_TEXTURE_2D && type->getResourceAccess() == SLANG_RESOURCE_ACCESS_READ_WRITE &&
+                       isFloatTexel(type->getResourceResultType())) {
+                param.kind = ParamKind::StorageImage;
+                param.imageFormat = imageFormatName(p->getImageFormat());
+            }
         }
         if (category == Category::DescriptorTableSlot) {
             param.set = p->getBindingSpace();
@@ -685,13 +727,15 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
         out.params.push_back(std::move(param));
     }
 
-    auto* vertex = b.layout->getEntryPointByIndex(b.vertexIndex);
-    for (unsigned i = 0; i < vertex->getParameterCount(); i++)
-        collectVertexInputs(vertex->getParameterByIndex(i), 0, out.vertexInputs);
+    if (!compute) {
+        auto* vertex = b.layout->getEntryPointByIndex(b.vertexIndex);
+        for (unsigned i = 0; i < vertex->getParameterCount(); i++)
+            collectVertexInputs(vertex->getParameterByIndex(i), 0, out.vertexInputs);
 
-    auto* fragment = b.layout->getEntryPointByIndex(b.fragmentIndex);
-    if (auto* result = fragment->getResultVarLayout())
-        out.colorOutputCount = (uint32_t)result->getTypeLayout()->getSize(Category::VaryingOutput);
+        auto* fragment = b.layout->getEntryPointByIndex(b.fragmentIndex);
+        if (auto* result = fragment->getResultVarLayout())
+            out.colorOutputCount = (uint32_t)result->getTypeLayout()->getSize(Category::VaryingOutput);
+    }
 
     for (SlangInt32 i = 0; i < b.module->getDependencyFileCount(); i++)
         out.dependencies.push_back(b.module->getDependencyFilePath(i));
