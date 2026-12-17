@@ -126,18 +126,93 @@ Vec3 cameraPosition(const Pass& p) {
 }
 
 
+// One number for every axis, or a list with one for each: 2 or [2, 1, 2].
+template <typename T, typename Ok>
+void perAxis(Object& o, const char* key, T* out, uint32_t axes, const std::string& shape, const char* kind, Ok ok) {
+    const json* v = o.get(key);
+    if (!v) return;
+    const std::string wanted = std::string("must be ") + kind + ", or a list of " + std::to_string(axes) +
+                               " of them for a " + shape;
+    if (!v->is_array()) {
+        if (!ok(*v)) o.fail(key, wanted);
+        for (uint32_t i = 0; i < axes; i++) out[i] = v->get<T>();
+        return;
+    }
+    if (v->size() != axes) o.fail(key, wanted);
+    for (uint32_t i = 0; i < axes; i++) {
+        if (!ok((*v)[i])) o.fail(key, wanted);
+        out[i] = (*v)[i].get<T>();
+    }
+}
+
+// "mesh": a shape or a file by name, or a shape with what to make it with:
+//   { "shape": "plane", "size": [8, 8], "segments": 200, "uvScale": 4 }
+void readMesh(const json& v, Object& o, Pass& p, const std::string& directory, const std::string& where) {
+    p.shape = {};
+    p.meshFile.clear();
+    if (v.is_string()) {
+        p.mesh = v.get<std::string>();
+        if (isMeshFile(p.mesh)) p.meshFile = (std::filesystem::path(directory) / p.mesh).lexically_normal().string();
+        else p.shape.shape = p.mesh;
+        return;
+    }
+    if (!v.is_object()) o.fail("mesh", "must be the name of a shape, a mesh file, or an object with a \"shape\"");
+
+    Object m(v, where + ": mesh");
+    MeshShape& shape = p.shape;
+    std::string known;
+    for (auto& name : shapeNames()) known += (known.empty() ? "" : ", ") + name;
+    if (!m.get("shape")) throw std::runtime_error(where + ": mesh: \"shape\" is required (" + known + ")");
+    m.text("shape", shape.shape);
+    if (isMeshFile(shape.shape))
+        m.fail("shape", "is a built-in shape (" + known + "); a mesh file is written without the braces: "
+                        "\"mesh\": \"" + shape.shape + "\"");
+    if (std::find(shapeNames().begin(), shapeNames().end(), shape.shape) == shapeNames().end())
+        m.fail("shape", "must be one of " + known + ", not \"" + shape.shape + "\"");
+
+    const bool sphere = shape.shape == "sphere";
+    const uint32_t axes = shape.shape == "cube" ? 3 : shape.shape == "fullscreen" ? 0 : 2;
+    auto positive = [](const json& n) { return n.is_number() && n.get<double>() > 0 && std::isfinite(n.get<double>()); };
+    auto whole = [](const json& n) { return n.is_number_unsigned() && n.get<uint64_t>() >= 1 && n.get<uint64_t>() <= 100000; };
+    auto anyNumber = [](const json& n) { return n.is_number(); };
+
+    if (axes == 0) {
+        for (const char* key : {"size", "radius", "segments", "uvScale"})
+            if (m.get(key)) m.fail(key, "means nothing to the fullscreen triangle, which always covers the picture");
+    } else if (sphere) {
+        if (m.get("size")) m.fail("size", "is not what a sphere has; give it a \"radius\"");
+        if (auto* radius = m.get("radius")) {
+            if (!positive(*radius)) m.fail("radius", "must be a number above zero");
+            shape.radius = radius->get<float>();
+        }
+        // One number is how many segments go around; half as many go from pole to pole.
+        const json* segments = m.get("segments");
+        if (segments && whole(*segments)) {
+            shape.segments[0] = segments->get<uint32_t>();
+            shape.segments[1] = std::max(2u, shape.segments[0] / 2);
+        } else {
+            perAxis(m, "segments", shape.segments, 2, "sphere (around it, and from pole to pole)",
+                    "a whole number of 1 or more", whole);
+        }
+        if (segments && (shape.segments[0] < 3 || shape.segments[1] < 2))
+            m.fail("segments", "must be at least 3 around a sphere and 2 from pole to pole");
+    } else {
+        if (m.get("radius")) m.fail("radius", "is what a sphere has; a " + shape.shape + " has a \"size\"");
+        perAxis(m, "size", shape.size, axes, shape.shape, "a number above zero", positive);
+        perAxis(m, "segments", shape.segments, axes, shape.shape, "a whole number of 1 or more", whole);
+    }
+    if (axes) perAxis(m, "uvScale", shape.uvScale, 2, "texture's two directions", "a number", anyNumber);
+    m.finish();
+    p.mesh = shape.describe();
+}
+
 // Reads the settings a pass can have. Only keys that are present change `p`,
 // so the same function reads the project-wide defaults and each pass on top.
 void readPass(Object& o, Pass& p, const std::string& directory, const std::string& where) {
     std::string shader;
     o.text("shader", shader);
     if (!shader.empty()) p.shader = (std::filesystem::path(directory) / shader).lexically_normal().string();
-    if (o.get("mesh")) {
-        o.text("mesh", p.mesh);
-        p.meshFile = isMeshFile(p.mesh)
-                         ? (std::filesystem::path(directory) / p.mesh).lexically_normal().string()
-                         : std::string();
-    }
+    if (auto* mesh = o.get("mesh")) readMesh(*mesh, o, p, directory, where);
 
     if (auto* size = o.get("size")) {
         if (!size->is_array() || size->size() != 2 || !(*size)[0].is_number_unsigned() ||
@@ -176,6 +251,8 @@ void readPass(Object& o, Pass& p, const std::string& directory, const std::strin
     }
     if (auto* model = o.get("model")) {
         Object m(*model, where + ": model");
+        m.numbers("position", p.model.position);
+        m.numbers("rotate", p.model.rotate);
         m.number("rotateY", p.model.rotateY);
         m.number("spinY", p.model.spinY);
         m.number("scale", p.model.scale);
@@ -333,7 +410,10 @@ std::vector<double> builtinValue(const Pass& p, const FrameTime& t, const std::s
     Vec3 eye = cameraPosition(p);
     if (name == "cameraPosition") return {eye.x, eye.y, eye.z};
 
-    Mat4 model = rotationY((p.model.rotateY + p.model.spinY * t.time) * kDegrees) * scaling(p.model.scale);
+    const Model& m = p.model;
+    Mat4 model = translation({m.position[0], m.position[1], m.position[2]}) *
+                 rotationY((m.rotateY + m.spinY * t.time) * kDegrees) * rotationZ(m.rotate[2] * kDegrees) *
+                 rotationY(m.rotate[1] * kDegrees) * rotationX(m.rotate[0] * kDegrees) * scaling(m.scale);
     Mat4 view = lookAt(eye, {p.camera.target[0], p.camera.target[1], p.camera.target[2]}, {0, 1, 0});
     Mat4 proj = perspective(p.camera.fov * kDegrees, (float)p.render.width / (float)p.render.height,
                             p.camera.nearPlane, p.camera.farPlane);
@@ -352,7 +432,7 @@ std::vector<double> builtinValue(const Pass& p, const FrameTime& t, const std::s
 }
 
 MeshData loadPassMesh(const Pass& pass) {
-    if (pass.meshFile.empty()) return makeMesh(pass.mesh);
+    if (pass.meshFile.empty()) return makeMesh(pass.shape);
     MeshData mesh = loadMesh(pass.meshFile);
     if (pass.model.fit) {
         float scale = fitToUnitSphere(mesh);

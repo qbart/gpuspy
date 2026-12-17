@@ -239,7 +239,9 @@ bool same(const Camera& a, const Camera& b) {
 }
 
 bool same(const Model& a, const Model& b) {
-    return a.rotateY == b.rotateY && a.spinY == b.spinY && a.scale == b.scale && a.fit == b.fit;
+    return a.position[0] == b.position[0] && a.position[1] == b.position[1] && a.position[2] == b.position[2] &&
+           a.rotate[0] == b.rotate[0] && a.rotate[1] == b.rotate[1] && a.rotate[2] == b.rotate[2] &&
+           a.rotateY == b.rotateY && a.spinY == b.spinY && a.scale == b.scale && a.fit == b.fit;
 }
 
 std::vector<PassOriginal> originalsOf(const Session& session) {
@@ -1392,7 +1394,9 @@ void Viewer::copyEdits() {
         }
         if (!same(pass.model, originals_[i].model)) {
             const Model& m = pass.model;
-            part += "\"model\": { \"rotateY\": " + jsonNumber(m.rotateY) + ", \"spinY\": " + jsonNumber(m.spinY) +
+            part += "\"model\": { \"position\": " + jsonNumbers({m.position[0], m.position[1], m.position[2]}) +
+                    ", \"rotate\": " + jsonNumbers({m.rotate[0], m.rotate[1], m.rotate[2]}) +
+                    ", \"rotateY\": " + jsonNumber(m.rotateY) + ", \"spinY\": " + jsonNumber(m.spinY) +
                     ", \"scale\": " + jsonNumber(m.scale) + (m.fit ? "" : ", \"fit\": false") + " },\n";
         }
         std::string inputs;
@@ -1486,6 +1490,16 @@ void Viewer::inputsPanel(size_t passIndex) {
         ImGui::SeparatorText(own ? "Model" : ("Model of " + pass.name).c_str());
         if (beginRows("model")) {
             Model& m = pass.model;
+            const Model& was = original.model;
+            auto three = [&](const char* name, float* value, const float* file, float speed, const char* format) {
+                ImGui::PushID(name);
+                const bool edited = value[0] != file[0] || value[1] != file[1] || value[2] != file[2];
+                if (label(name, edited)) memcpy(value, file, sizeof(float) * 3), changed = true;
+                changed |= ImGui::DragFloat3("##v", value, speed, 0, 0, format);
+                ImGui::PopID();
+            };
+            three("position", m.position, was.position, 0.01f, "%.3f");
+            three("rotate", m.rotate, was.rotate, 0.5f, "%.1f");
             number("rotateY", m.rotateY, original.model.rotateY, 0.5f, -1e6f, 1e6f, "%.1f deg");
             number("spinY", m.spinY, original.model.spinY, 0.5f, -1e6f, 1e6f, "%.1f deg/s");
             number("scale", m.scale, original.model.scale, std::max(0.001f, m.scale * 0.01f), 0.0001f, 1e6f, "%.3f");

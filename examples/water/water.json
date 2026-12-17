@@ -1,0 +1,37 @@
+// Water on a flat plane; see water.slang.
+//   gpuspy view examples/water/water.json    drag the numbers under Inputs
+{
+  "shader": "water.slang",
+  "size": [768, 512],
+  "clearColor": [0.62, 0.78, 0.92, 1],
+  "frames": 240,
+
+  // A built-in shape with what to make it of. The waves move the vertices, so
+  // the plane needs many of them: 300 segments each way are ten to a metre.
+  // "uvScale" makes textures repeat that many times across the plane.
+  "mesh": { "shape": "plane", "size": [30, 30], "segments": 300, "uvScale": 10 },
+
+  "camera": { "target": [0, 0, 0], "distance": 10, "yaw": 25, "pitch": 16, "fov": 45 },
+
+  "inputs": {
+    "scene.viewProj": "@viewProj",
+    "scene.model": "@model",
+    "scene.cameraPosition": "@cameraPosition",
+    "scene.time": "@time",
+
+    "water.waveHeight": 0.16,
+    "water.waveLength": 5.0,
+    "water.choppiness": 0.7,
+    "water.speed": 1.0,
+    "water.wind": [1.0, 0.35],
+    "water.rippleStrength": 0.35,
+    "water.foam": 0.3,
+    "water.sunDirection": [-0.35, 0.3, -0.9],
+    "water.sunColour": "#fff0cc",
+
+    // An image holding normals, not colours, hence "srgb": false.
+    "ripples": { "texture": "ripples.png", "srgb": false },
+    "waterRamp": { "gradient": ["#03202f", "#0a4f63", "#2f9c98", "#8fd9cf"] },
+    "skyRamp": { "gradient": ["#cfe3f4", "#7fb2e3", "#2f6fb8"] }
+  }
+}

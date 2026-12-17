@@ -23,10 +23,33 @@ struct MeshData {
     std::string streamNames() const;
 };
 
-// "sphere", "cube", "quad" (unit-ish shapes around the origin, counter-clockwise
-// front faces) or "fullscreen" (one triangle already in clip space).
-// Throws std::runtime_error for an unknown name.
-MeshData makeMesh(const std::string& name);
+// A built-in shape and how it is made. Shapes sit around the origin with
+// counter-clockwise front faces and uv (0,0) at the top-left of each face.
+//   sphere      `radius`; `segments` around it and from pole to pole
+//   cube        `size` along x, y and z; `segments` along each; six faces of
+//               their own, each with the whole uv range
+//   plane       flat on the ground, facing up (+Y): `size` along x and z,
+//               `segments` along each; u runs along +X, v along +Z
+//   quad        the same standing up, facing +Z: `size` along x and y
+//   fullscreen  one triangle already in clip space; nothing to set
+struct MeshShape {
+    std::string shape = "sphere";
+    float size[3] = {2, 2, 2};
+    float radius = 1;
+    uint32_t segments[3] = {0, 0, 0}; // 0: the shape's own (sphere 64 and 32, others 1)
+    float uvScale[2] = {1, 1};        // how often a texture repeats across a face
+
+    // "plane 8x8 in 200x200 segments": the shape with what was set about it.
+    std::string describe() const;
+};
+
+// The names a shape can have.
+const std::vector<std::string>& shapeNames();
+
+// Throws std::runtime_error for an unknown shape, or one with more vertices
+// than kMaxShapeVertices.
+MeshData makeMesh(const MeshShape& shape);
+constexpr uint32_t kMaxShapeVertices = 4000000;
 
 // True for names that are mesh files (.obj, .gltf, .glb) rather than built-ins.
 bool isMeshFile(const std::string& name);
@@ -40,7 +63,7 @@ bool isMeshFile(const std::string& name);
 MeshData loadMesh(const std::string& file);
 
 // Moves the mesh to the origin and scales it to fit a sphere of radius 1, the
-// size of the built-in meshes. Returns the scale that was applied.
+// size the built-in shapes have unless told otherwise. Returns the scale that was applied.
 float fitToUnitSphere(MeshData& mesh);
 
 // Maps a shader vertex input to a stream name by its semantic or field name

@@ -41,6 +41,14 @@ README). Not there yet:
 - **A third dimension.** The grid is x and y; threads with z above 0 run but
   keep no watches.
 
+## Meshes and textures
+
+- **Textures have no smaller versions of themselves (mipmaps).** A texture
+  repeated many times across a large plane flickers where it gets smaller than
+  a pixel. `examples/water` fades its ripples with distance for that reason.
+- **More shapes** (cylinder, cone, torus) and editing a shape's size and
+  segments in the window, which today takes a change to the project file.
+
 ## Looked at and left alone
 
 - **Reducing the statistics a second time on the GPU.** The statistics shader

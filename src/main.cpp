@@ -170,6 +170,9 @@ const char* kStarterProject = R"json(// @NAME@.json: starter project made by `gp
 {
   "shader": "@NAME@.slang",
   "size": [512, 512],
+  // sphere, cube, plane, quad, fullscreen or a .obj, .gltf or .glb file. A
+  // shape can be made to measure:
+  //   { "shape": "plane", "size": [8, 8], "segments": 100, "uvScale": 4 }
   "mesh": "sphere",
   "clearColor": [0.02, 0.02, 0.03, 1],
 

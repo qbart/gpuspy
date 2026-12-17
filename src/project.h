@@ -61,9 +61,13 @@ struct Camera {
     float nearPlane = 0.1f, farPlane = 100;
 };
 
+// Where the mesh is put: scaled, turned by `rotate`, then about the vertical
+// by `rotateY` and `spinY`, then moved to `position`.
 struct Model {
-    float rotateY = 0; // degrees
-    float spinY = 0;   // degrees per second
+    float position[3] = {0, 0, 0};
+    float rotate[3] = {0, 0, 0}; // degrees about x, then y, then z
+    float rotateY = 0;           // degrees
+    float spinY = 0;             // degrees per second
     float scale = 1;
     bool fit = true;   // mesh files only: centre the mesh and scale it to radius 1
 };
@@ -72,8 +76,10 @@ struct Model {
 struct Pass {
     std::string name = "main";
     std::string shader;          // resolved path
-    std::string mesh = "sphere"; // a built-in mesh, or a file as written in the project
-    std::string meshFile;        // resolved path when `mesh` is a file, else empty
+    std::string mesh = "sphere"; // what the mesh is called in messages: the built-in shape
+                                 // with what was set about it, or the file as written
+    MeshShape shape;             // the built-in shape, when the mesh is no file
+    std::string meshFile;        // resolved path when the mesh is a file, else empty
     bool columnMajor = false;
     RenderSettings render;
     Camera camera;

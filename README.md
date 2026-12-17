@@ -53,7 +53,48 @@ several passes, where a later pass reads the colour or depth of an earlier one.
 A pass can also run a compute shader instead of drawing a mesh.
 See `examples/` for a single shader (`mesh`), an animated one with a capture
 trigger (`pulse`), two passes (`passes`), the kinds of input values (`inputs`),
-watches in the vertex shader (`vertex`) and a compute shader (`compute`).
+watches in the vertex shader (`vertex`), a compute shader (`compute`) and
+water on a plane made to measure (`water`).
+
+### Meshes
+
+`"mesh"` says what a pass draws: a built-in shape by name, a `.obj`, `.gltf` or
+`.glb` file, or a shape with what to make it of:
+
+```json
+"mesh": "sphere"
+"mesh": "models/teapot.glb"
+"mesh": { "shape": "plane", "size": [30, 30], "segments": 300, "uvScale": 10 }
+```
+
+| Shape | What it is | `size` | `segments` |
+|---|---|---|---|
+| `plane` | Flat on the ground, facing up. | Along x and z, 2 each. | Along x and z, 1 each. |
+| `quad` | The same standing up, facing +Z. | Along x and y, 2 each. | Along x and y, 1 each. |
+| `cube` | Six faces, each with the whole texture. | Along x, y and z, 2 each. | Along x, y and z, 1 each. |
+| `sphere` | Has a `radius` (1) instead of a size. | | Around it and from pole to pole, 64 and 32. |
+| `fullscreen` | One triangle covering the picture, already in clip space. | | |
+
+- `size` and `segments` take one number for every direction or a list with one
+  for each: `"size": 4`, `"size": [4, 1, 2]`. One number of segments for a
+  sphere goes around it, and half as many from pole to pole.
+- A shader that moves vertices needs segments to move: a plane of 1 segment
+  has 4 vertices. A shape can have up to 4 million.
+- `"uvScale"` multiplies the texture coordinates, so `4` repeats a texture four
+  times across a face and `[4, 1]` only along u. Whether a texture repeats or
+  stops at its edge is set on its input, see below.
+- Every shape is centred on the origin and has `position`, `normal`, `uv`,
+  `tangent` and `color` for the vertex shader's inputs. uv (0,0) is the
+  top-left of a face; on a plane u runs along +X and v along +Z.
+
+`"model"` puts the mesh in the scene, and `@model` gives the shader the
+matrix: `"scale"`, then `"rotate": [x, y, z]` in degrees, then `"rotateY"` and
+`"spinY"` (degrees, and degrees per second) about the vertical, then
+`"position": [x, y, z]`. A mesh file is first centred and scaled to the size
+of the default shapes unless the model says `"fit": false`.
+
+Textures are inputs like any other, see below. Changing the mesh in the
+project file reloads it in the window; it cannot be edited there.
 
 ### Watches
 

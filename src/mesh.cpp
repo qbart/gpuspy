@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <map>
 #include <stdexcept>
 
@@ -59,8 +60,24 @@ struct Builder {
     }
 };
 
-MeshData sphere() {
-    const int slices = 64, stacks = 32;
+// What the shape is made with, its own values filled in where none are given.
+struct Resolved {
+    uint32_t segments[3];
+    uint32_t axes; // how many of size and segments the shape has
+};
+
+Resolved resolve(const MeshShape& s) {
+    Resolved r{{1, 1, 1}, 0};
+    if (s.shape == "sphere") r = {{64, 32, 1}, 2};
+    else if (s.shape == "cube") r.axes = 3;
+    else if (s.shape == "plane" || s.shape == "quad") r.axes = 2;
+    for (uint32_t i = 0; i < r.axes; i++)
+        if (s.segments[i]) r.segments[i] = s.segments[i];
+    return r;
+}
+
+MeshData sphere(const MeshShape& shape, const Resolved& made) {
+    const int slices = (int)made.segments[0], stacks = (int)made.segments[1];
     const float pi = 3.14159265358979f;
     Builder b;
     for (int y = 0; y <= stacks; y++) {
@@ -73,7 +90,7 @@ MeshData sphere() {
             // texture is not mirrored; u = 0 faces +Z.
             Vec3 n{std::sin(polar) * std::sin(around), std::cos(polar), std::sin(polar) * std::cos(around)};
             Vec3 t{std::cos(around), 0, -std::sin(around)};
-            b.add(n, n, u, v, t);
+            b.add(n * shape.radius, n, u * shape.uvScale[0], v * shape.uvScale[1], t);
         }
     }
     for (int y = 0; y < stacks; y++)
@@ -86,35 +103,46 @@ MeshData sphere() {
     return b.finish();
 }
 
-void face(Builder& b, Vec3 n, Vec3 right, Vec3 up) {
-    uint32_t i0 = b.add(n - right + up, n, 0, 0, right);
-    uint32_t i1 = b.add(n + right + up, n, 1, 0, right);
-    uint32_t i2 = b.add(n + right - up, n, 1, 1, right);
-    uint32_t i3 = b.add(n - right - up, n, 0, 1, right);
-    b.triangle(i0, i1, i2);
-    b.triangle(i0, i2, i3);
+// A flat grid around `centre`: `right` and `up` reach from there to the middle
+// of its right and top edge. uv (0,0) is the top-left corner.
+void grid(Builder& b, const MeshShape& shape, Vec3 centre, Vec3 right, Vec3 up, uint32_t across, uint32_t down) {
+    const Vec3 n = normalize(cross(right, up));
+    const Vec3 t = normalize(right);
+    const uint32_t first = (uint32_t)(b.position.size() / 3);
+    for (uint32_t y = 0; y <= down; y++)
+        for (uint32_t x = 0; x <= across; x++) {
+            // The corners are set rather than computed, so that they are exact.
+            const float u = x == across ? 1.0f : (float)x / (float)across;
+            const float v = y == down ? 1.0f : (float)y / (float)down;
+            b.add(centre + right * (u * 2 - 1) + up * (1 - v * 2), n, u * shape.uvScale[0], v * shape.uvScale[1], t);
+        }
+    for (uint32_t y = 0; y < down; y++)
+        for (uint32_t x = 0; x < across; x++) {
+            const uint32_t i0 = first + y * (across + 1) + x, i1 = i0 + 1;
+            const uint32_t i3 = i0 + across + 1, i2 = i3 + 1;
+            b.triangle(i0, i1, i2);
+            b.triangle(i0, i2, i3);
+        }
 }
 
-MeshData cube() {
+MeshData cube(const MeshShape& shape, const Resolved& made) {
+    const float x = shape.size[0] / 2, y = shape.size[1] / 2, z = shape.size[2] / 2;
+    const uint32_t* n = made.segments;
     Builder b;
-    face(b, {0, 0, 1}, {1, 0, 0}, {0, 1, 0});
-    face(b, {0, 0, -1}, {-1, 0, 0}, {0, 1, 0});
-    face(b, {1, 0, 0}, {0, 0, -1}, {0, 1, 0});
-    face(b, {-1, 0, 0}, {0, 0, 1}, {0, 1, 0});
-    face(b, {0, 1, 0}, {1, 0, 0}, {0, 0, -1});
-    face(b, {0, -1, 0}, {1, 0, 0}, {0, 0, 1});
+    grid(b, shape, {0, 0, z}, {x, 0, 0}, {0, y, 0}, n[0], n[1]);
+    grid(b, shape, {0, 0, -z}, {-x, 0, 0}, {0, y, 0}, n[0], n[1]);
+    grid(b, shape, {x, 0, 0}, {0, 0, -z}, {0, y, 0}, n[2], n[1]);
+    grid(b, shape, {-x, 0, 0}, {0, 0, z}, {0, y, 0}, n[2], n[1]);
+    grid(b, shape, {0, y, 0}, {x, 0, 0}, {0, 0, -z}, n[0], n[2]);
+    grid(b, shape, {0, -y, 0}, {x, 0, 0}, {0, 0, z}, n[0], n[2]);
     return b.finish();
 }
 
-MeshData quad() {
+// Lying on the ground it faces up, standing it faces +Z.
+MeshData flat(const MeshShape& shape, const Resolved& made, bool standing) {
     Builder b;
-    Vec3 n{0, 0, 1};
-    uint32_t i0 = b.add({-1, 1, 0}, n, 0, 0, {1, 0, 0});
-    uint32_t i1 = b.add({1, 1, 0}, n, 1, 0, {1, 0, 0});
-    uint32_t i2 = b.add({1, -1, 0}, n, 1, 1, {1, 0, 0});
-    uint32_t i3 = b.add({-1, -1, 0}, n, 0, 1, {1, 0, 0});
-    b.triangle(i0, i1, i2);
-    b.triangle(i0, i2, i3);
+    const Vec3 up = standing ? Vec3{0, shape.size[1] / 2, 0} : Vec3{0, 0, -shape.size[1] / 2};
+    grid(b, shape, {0, 0, 0}, {shape.size[0] / 2, 0, 0}, up, made.segments[0], made.segments[1]);
     return b.finish();
 }
 
@@ -139,12 +167,61 @@ std::string simplified(const std::string& s) {
 
 } // namespace
 
-MeshData makeMesh(const std::string& name) {
-    if (name == "sphere") return sphere();
-    if (name == "cube") return cube();
-    if (name == "quad") return quad();
-    if (name == "fullscreen") return fullscreen();
-    throw std::runtime_error("unknown mesh '" + name + "' (use sphere, cube, quad, fullscreen, "
+const std::vector<std::string>& shapeNames() {
+    static const std::vector<std::string> names = {"sphere", "cube", "plane", "quad", "fullscreen"};
+    return names;
+}
+
+namespace {
+
+std::string plain(float v) {
+    char text[32];
+    snprintf(text, sizeof text, "%g", v);
+    return text;
+}
+
+} // namespace
+
+std::string MeshShape::describe() const {
+    const MeshShape standard;
+    const Resolved made = resolve(*this);
+    std::string out = shape;
+    if (shape == "sphere") {
+        if (radius != standard.radius) out += " of radius " + plain(radius);
+    } else {
+        bool sized = false;
+        for (uint32_t i = 0; i < made.axes; i++) sized = sized || size[i] != standard.size[i];
+        for (uint32_t i = 0; sized && i < made.axes; i++) out += (i ? "x" : " ") + plain(size[i]);
+    }
+    bool divided = false;
+    for (uint32_t i = 0; i < made.axes; i++) divided = divided || segments[i] != 0;
+    if (divided) {
+        for (uint32_t i = 0; i < made.axes; i++) out += (i ? "x" : " in ") + std::to_string(made.segments[i]);
+        out += " segments";
+    }
+    if (uvScale[0] != 1 || uvScale[1] != 1) out += ", uv times " + plain(uvScale[0]) + "x" + plain(uvScale[1]);
+    return out;
+}
+
+MeshData makeMesh(const MeshShape& shape) {
+    const Resolved made = resolve(shape);
+    const uint32_t* n = made.segments;
+    uint64_t vertices = 3;
+    if (shape.shape == "sphere" || shape.shape == "plane" || shape.shape == "quad")
+        vertices = (uint64_t)(n[0] + 1) * (n[1] + 1);
+    else if (shape.shape == "cube")
+        vertices = 2 * ((uint64_t)(n[0] + 1) * (n[1] + 1) + (uint64_t)(n[2] + 1) * (n[1] + 1) +
+                        (uint64_t)(n[0] + 1) * (n[2] + 1));
+    if (vertices > kMaxShapeVertices)
+        throw std::runtime_error("the mesh '" + shape.describe() + "' would have " + std::to_string(vertices) +
+                                 " vertices; the most a built-in shape can have is " +
+                                 std::to_string(kMaxShapeVertices));
+    if (shape.shape == "sphere") return sphere(shape, made);
+    if (shape.shape == "cube") return cube(shape, made);
+    if (shape.shape == "plane") return flat(shape, made, false);
+    if (shape.shape == "quad") return flat(shape, made, true);
+    if (shape.shape == "fullscreen") return fullscreen();
+    throw std::runtime_error("unknown mesh '" + shape.shape + "' (use sphere, cube, plane, quad, fullscreen, "
                              "or a .obj, .gltf or .glb file)");
 }
 
