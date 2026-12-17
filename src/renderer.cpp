@@ -395,13 +395,10 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         fragmentModule_ = createModule(gpu_, program_.fragmentSpirv);
         std::vector<uint32_t> early = program_.fragmentSpirv;
         twoPass_ = watching && addEarlyFragmentTests(early);
-        if (twoPass_) {
-            fragmentEarlyModule_ = createModule(gpu_, early);
-            depthPipeline_ = createPipeline(fragmentModule_, VK_COMPARE_OP_LESS, true, false);
-            pipeline_ = createPipeline(fragmentEarlyModule_, VK_COMPARE_OP_EQUAL, false, true);
-        } else {
-            pipeline_ = createPipeline(fragmentModule_, VK_COMPARE_OP_LESS, true, true);
-        }
+        if (twoPass_) fragmentEarlyModule_ = createModule(gpu_, early);
+        createPipelines(false);
+        if (settings_.wireframe && !setWireframe(true))
+            throw std::runtime_error("\"wireframe\" is set, and this device cannot draw triangles as their edges");
     } catch (...) {
         destroyAll();
         throw;
@@ -415,6 +412,8 @@ void Renderer::destroyAll() {
     vkDeviceWaitIdle(device);
     if (pipeline_) vkDestroyPipeline(device, pipeline_, nullptr);
     if (depthPipeline_) vkDestroyPipeline(device, depthPipeline_, nullptr);
+    if (linePipeline_) vkDestroyPipeline(device, linePipeline_, nullptr);
+    if (lineDepthPipeline_) vkDestroyPipeline(device, lineDepthPipeline_, nullptr);
     if (vertexModule_) vkDestroyShaderModule(device, vertexModule_, nullptr);
     if (fragmentModule_) vkDestroyShaderModule(device, fragmentModule_, nullptr);
     if (fragmentEarlyModule_) vkDestroyShaderModule(device, fragmentEarlyModule_, nullptr);
@@ -432,7 +431,7 @@ void Renderer::destroyAll() {
                       &spyEnabled_, &spyDisabled_})
         gpu_.destroy(*b);
     for (Image* im : {&color_, &depth_, &watchValues_, &watchMeta_}) gpu_.destroy(*im);
-    pipeline_ = depthPipeline_ = VK_NULL_HANDLE;
+    pipeline_ = depthPipeline_ = linePipeline_ = lineDepthPipeline_ = VK_NULL_HANDLE;
     vertexModule_ = fragmentModule_ = fragmentEarlyModule_ = computeModule_ = VK_NULL_HANDLE;
     pipelineLayout_ = VK_NULL_HANDLE;
     descriptorPool_ = VK_NULL_HANDLE;
@@ -443,8 +442,28 @@ void Renderer::destroyAll() {
     vertexBuffers_.clear();
 }
 
+// The pipeline that draws the picture and, when watching, the one for the
+// depth pre-pass before it; filling the triangles or drawing their edges.
+void Renderer::createPipelines(bool lines) {
+    VkPipeline& main = lines ? linePipeline_ : pipeline_;
+    VkPipeline& depth = lines ? lineDepthPipeline_ : depthPipeline_;
+    if (twoPass_) {
+        depth = createPipeline(fragmentModule_, VK_COMPARE_OP_LESS, true, false, lines);
+        main = createPipeline(fragmentEarlyModule_, VK_COMPARE_OP_EQUAL, false, true, lines);
+    } else {
+        main = createPipeline(fragmentModule_, VK_COMPARE_OP_LESS, true, true, lines);
+    }
+}
+
+bool Renderer::setWireframe(bool on) {
+    if (program_.compute() || (on && !gpu_.wireframe)) return false;
+    if (on && !linePipeline_) createPipelines(true);
+    wireframe_ = on;
+    return true;
+}
+
 VkPipeline Renderer::createPipeline(VkShaderModule fragment, VkCompareOp depthCompare,
-                                    bool depthWrite, bool colorWrite) {
+                                    bool depthWrite, bool colorWrite, bool lines) {
     VkPipelineShaderStageCreateInfo stages[2] = {};
     stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -472,7 +491,7 @@ VkPipeline Renderer::createPipeline(VkShaderModule fragment, VkCompareOp depthCo
     viewportState.pScissors = &scissor;
 
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.polygonMode = lines ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     raster.cullMode = settings_.cull == CullMode::Back    ? VK_CULL_MODE_BACK_BIT
                       : settings_.cull == CullMode::Front ? VK_CULL_MODE_FRONT_BIT
                                                           : VK_CULL_MODE_NONE;
@@ -740,8 +759,8 @@ void Renderer::draw(VkCommandBuffer cmd) {
                                     program_.spySet, 1, &spySet, 0, nullptr);
         vkCmdDrawIndexed(cmd, indexCount_, 1, 0, 0, 0);
     };
-    if (twoPass_) draw(depthPipeline_, spySetDisabled_);
-    draw(pipeline_, spySetEnabled_);
+    if (twoPass_) draw(wireframe_ ? lineDepthPipeline_ : depthPipeline_, spySetDisabled_);
+    draw(wireframe_ ? linePipeline_ : pipeline_, spySetEnabled_);
     vkCmdEndRendering(cmd);
 
     // Leave both targets readable as textures for the passes that follow,

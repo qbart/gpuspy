@@ -237,6 +237,10 @@ void readPass(Object& o, Pass& p, const std::string& directory, const std::strin
     if (layout == "row" || layout == "column") p.columnMajor = layout == "column";
     else if (!layout.empty()) o.fail("matrixLayout", "must be row or column");
     o.numbers("clearColor", p.render.clearColor);
+    if (auto* wireframe = o.get("wireframe")) {
+        if (!wireframe->is_boolean()) o.fail("wireframe", "must be true or false");
+        p.render.wireframe = wireframe->get<bool>();
+    }
 
     if (auto* camera = o.get("camera")) {
         Object c(*camera, where + ": camera");

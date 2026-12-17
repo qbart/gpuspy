@@ -61,6 +61,9 @@ public:
     bool softwareDevice = false;
     uint32_t timestampBits = 0; // of the queue's timestamps; 0 when it has none
     bool storageWithoutFormat = false; // shaders may use an RWTexture2D that names no format
+    bool wireframe = false;            // triangles can be drawn as their edges
+    bool tessellation = false;         // hull and domain shaders
+    bool geometry = false;             // geometry shaders
     bool validationEnabled = false;
     uint32_t validationErrors = 0; // messages of severity "error" seen so far
 

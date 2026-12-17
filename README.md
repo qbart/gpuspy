@@ -129,6 +129,10 @@ large as the middle of the window instead of at the project's `"size"`, and so
 is every pass that has that size. Passes of another size keep theirs. The
 choice is remembered, and `gpuspy run` always uses the project's size.
 
+**Wire** (or `W`) draws the edges of the triangles instead of filling them, in
+every pass that draws a mesh. `"wireframe": true` in the project file does the
+same for `gpuspy run`.
+
 The camera, the model and every number or colour given in the project file can
 be changed in the right panel (drag, or Ctrl+click to type), and a right-drag
 on the picture orbits the camera. Edits survive reloads but are not written to
@@ -205,6 +209,7 @@ JSON, with comments allowed. This one is shortened from `examples/water`:
 | `"clearColor"` | What the picture starts as. | `[0, 0, 0, 1]` |
 | `"colorFormat"` | `rgba8`, `rgba8_srgb` or `rgba32f`. | `rgba8_srgb` |
 | `"cull"` | `back`, `front` or `none`. | `back` |
+| `"wireframe"` | `true` draws the edges of the triangles instead of filling them. | `false` |
 | `"matrixLayout"` | `row` or `column`: how matrices are laid out in the shader's buffers. | `row` |
 | `"frames"`, `"fps"` | How many frames the project has, and how fast they play. | 1 frame, 60 a second |
 | `"passes"` | Several passes instead of one shader, see [Several passes](#several-passes). | |

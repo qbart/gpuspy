@@ -405,6 +405,8 @@ private:
     const Watch* watchOf(const Tile& tile) const;
     void pollFiles(double now);
     void followCanvas(double now);
+    bool wireShown(size_t pass) const;
+    void applyWireframe();
     void reload(const std::vector<std::string>& changed);
     void renderFrame();
     void refreshPictures(double now);
@@ -501,6 +503,9 @@ private:
     uint32_t canvasWidth_ = 0, canvasHeight_ = 0; // of the canvas in pixels, as last drawn
     double canvasSince_ = 0;                    // since when it has had that size
     std::vector<bool> filled_;                  // per pass: drawn at the canvas size
+    // Wireframe: -1 as the project file says, else 0 or 1 for every pass that
+    // draws a mesh other than the fullscreen triangle.
+    int wire_ = -1;
     bool fit_ = true;
     float zoom_ = 1;      // window pixels per image pixel
     ImVec2 centre_{0, 0}; // image position shown in the middle of the canvas
@@ -815,6 +820,31 @@ void Viewer::pollFiles(double now) {
 }
 
 // Loads the project. When that fails the previous session stays on screen.
+// Whether a pass draws the edges of its triangles, by the project file or by
+// the switch in the window.
+bool Viewer::wireShown(size_t index) const {
+    const Pass& pass = *session_->passes[index].pass;
+    const bool fullscreen = pass.meshFile.empty() && pass.shape.shape == "fullscreen";
+    return wire_ < 0 || fullscreen ? pass.render.wireframe : wire_ == 1;
+}
+
+void Viewer::applyWireframe() {
+    if (!session_) return;
+    bool refused = false;
+    for (size_t i = 0; i < session_->passes.size(); i++) {
+        Renderer& renderer = *session_->passes[i].renderer;
+        const bool want = wireShown(i);
+        if (renderer.wireframe() != want && !renderer.setWireframe(want) && !renderer.program().compute())
+            refused = true;
+    }
+    if (refused) {
+        wire_ = -1;
+        status_ = "this device cannot draw triangles as their edges";
+        statusIsError_ = true;
+    }
+    needRender_ = true;
+}
+
 // Loads the project again when Fill is on and the canvas has a new size, once
 // it has kept that size for a moment: a window being dragged larger passes
 // through many sizes.
@@ -928,6 +958,7 @@ void Viewer::reload(const std::vector<std::string>& changed) {
     needRender_ = true;
     status_ = (changed.empty() ? "loaded in " : "reloaded " + clockText() + " in ") + std::to_string(ms) + " ms";
     if (kept) status_ += ", values edited here kept";
+    applyWireframe();
     printf("%s in %lld ms; watching %zu files\n", changed.empty() ? "loaded" : "reloaded", (long long)ms,
            watcher_.size());
     fflush(stdout);
@@ -1082,6 +1113,11 @@ void Viewer::keys() {
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) playing_ = false, step(-1);
     if (ImGui::IsKeyPressed(ImGuiKey_Home, false)) frame_ = 0, needRender_ = true;
     if (ImGui::IsKeyPressed(ImGuiKey_F, false)) fit_ = true;
+    if (ImGui::IsKeyPressed(ImGuiKey_W, false) && session_) {
+        const Tile* tile = selected();
+        wire_ = tile && wireShown(tile->pass) ? 0 : 1;
+        applyWireframe();
+    }
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) pinned_ = false;
     if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) saveCapture();
 }
@@ -1398,6 +1434,14 @@ void Viewer::centre() {
         ImGui::SetItemTooltip("Draw the picture as large as this area instead of at the project's \"size\".\n"
                               "Passes of another size than the last one keep theirs, and `gpuspy run`\n"
                               "always uses the project's.");
+        ImGui::SameLine();
+        bool wire = wireShown(tile->pass);
+        if (ImGui::Checkbox("Wire", &wire)) {
+            wire_ = wire ? 1 : 0;
+            applyWireframe();
+        }
+        ImGui::SetItemTooltip("W\nDraw the edges of the triangles instead of filling them, in every pass\n"
+                              "that draws a mesh. The project file can say \"wireframe\": true for a pass.");
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("%.0f%%", zoom_ * 100);

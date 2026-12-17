@@ -31,6 +31,7 @@ struct RenderSettings {
     ColorFormat colorFormat = ColorFormat::Rgba8Srgb;
     CullMode cull = CullMode::Back;
     float clearColor[4] = {0, 0, 0, 1};
+    bool wireframe = false; // draw the edges of the triangles instead of filling them
     // Shader vertex input name -> mesh stream name, for inputs that cannot be
     // matched automatically.
     std::map<std::string, std::string> vertexMap;
@@ -120,6 +121,12 @@ public:
     // 0 where the watch did not run.
     const Image& watchValues() const { return watchValues_; }
     const Image& watchMeta() const { return watchMeta_; }
+    // Draws the edges of the triangles instead of filling them, from the next
+    // frame on. False, and nothing changes, on a device that cannot, and for
+    // a compute shader, which draws no triangles.
+    bool setWireframe(bool on);
+    bool wireframe() const { return wireframe_; }
+
     // As asked for, except for the colour format of a compute shader's target.
     const RenderSettings& settings() const { return settings_; }
 
@@ -137,7 +144,8 @@ private:
     };
 
     VkPipeline createPipeline(VkShaderModule fragment, VkCompareOp depthCompare, bool depthWrite,
-                              bool colorWrite);
+                              bool colorWrite, bool lines);
+    void createPipelines(bool lines);
     void createComputePipeline();
     void drawCompute(VkCommandBuffer cmd);
     void clearWatches(VkCommandBuffer cmd);
@@ -167,6 +175,9 @@ private:
     VkShaderModule computeModule_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;        // the only pipeline, or the watch pass
     VkPipeline depthPipeline_ = VK_NULL_HANDLE;   // depth pre-pass when watching
+    // The same two drawing edges; made when wireframe is first asked for.
+    VkPipeline linePipeline_ = VK_NULL_HANDLE, lineDepthPipeline_ = VK_NULL_HANDLE;
+    bool wireframe_ = false;
     bool twoPass_ = false;
     VkSampler sampler_ = VK_NULL_HANDLE;      // repeats
     VkSampler clampSampler_ = VK_NULL_HANDLE;

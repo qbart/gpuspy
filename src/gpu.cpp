@@ -181,6 +181,12 @@ Gpu::Gpu(const GpuOptions& options) {
                            has.features.shaderStorageImageReadWithoutFormat;
     f2.features.shaderStorageImageWriteWithoutFormat = storageWithoutFormat;
     f2.features.shaderStorageImageReadWithoutFormat = storageWithoutFormat;
+    wireframe = has.features.fillModeNonSolid;
+    tessellation = has.features.tessellationShader;
+    geometry = has.features.geometryShader;
+    f2.features.fillModeNonSolid = wireframe;
+    f2.features.tessellationShader = tessellation;
+    f2.features.geometryShader = geometry;
     f2.pNext = &f13;
 
     VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
