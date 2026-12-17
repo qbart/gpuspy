@@ -64,6 +64,10 @@ struct Watch {
     bool trigger = false; // declared with CAPTURE_IF
     uint32_t hash = 0;
     uint32_t layer = 0;   // layer of the watch images this value is written to
+    bool vertex = false;  // reached from the vertex shader: the value goes to the pixels
+                          // as more outputs of the vertex shader
+    bool fragment = false; // reached from the fragment shader. With both, a pixel has
+                           // the fragment shader's value where that ran the watch
 };
 
 struct ShaderProgram {
@@ -75,6 +79,8 @@ struct ShaderProgram {
     std::vector<Watch> watches;
     uint32_t spySet = 0;           // descriptor set of the watch images, if there are watches
     uint32_t colorOutputCount = 0;
+    uint32_t varyingLocations = 0; // locations the vertex shader outputs to, those that
+                                   // carry vertex-stage watches included
     bool columnMajor = false;
     std::vector<std::string> dependencies; // every source file the shader was built from
     std::string warnings;                  // compiler output of a successful build, if any

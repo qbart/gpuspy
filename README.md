@@ -51,8 +51,29 @@ A project file names the shader, the mesh it is drawn on (built-in, `.obj`,
 `.gltf` or `.glb`) and where each shader input gets its value. It can also list
 several passes, where a later pass reads the colour or depth of an earlier one.
 See `examples/` for a single shader (`mesh`), an animated one with a capture
-trigger (`pulse`), two passes (`passes`) and the kinds of input values
-(`inputs`).
+trigger (`pulse`), two passes (`passes`), the kinds of input values (`inputs`)
+and watches in the vertex shader (`vertex`).
+
+### Watches
+
+`WATCH(x)`, `WATCH_AS("name", x)` and `CAPTURE_IF(condition)` work in the
+fragment shader, in the vertex shader and in the functions they call, on
+floats, ints, uints and bools and vectors of them.
+
+Every watch is a picture with one value per pixel:
+
+- In the fragment shader, a pixel has the value of the fragment visible there.
+- In the vertex shader, a pixel has what the vertex shader would hand to the
+  fragment shader: a float blended across the triangle, an int, uint or bool
+  as the triangle's first vertex had it. Vertices of triangles that are hidden,
+  culled or outside the picture are not seen, so a `CAPTURE_IF` there does not
+  fire for them. Each watch takes two of the vertex shader's outputs, of which
+  a device has 16 to 32 in all; gpuspy says so when they run out.
+- In a loop the last pass through it wins, and a watch in a branch has a value
+  only where the branch ran.
+
+`gpuspy inspect` lists the watches of a shader and marks those in the vertex
+shader.
 
 ### Inputs
 

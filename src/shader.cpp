@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <sstream>
 
 using Slang::ComPtr;
@@ -62,9 +64,11 @@ struct Build {
     std::string diagnostics;
 };
 
+// The entry points used are the first of each stage, or those named.
 Build build(slang::IGlobalSession* global, const std::string& path, const std::string& source,
             const CompileOptions& options,
-            const std::vector<std::pair<std::string, std::string>>& macros) {
+            const std::vector<std::pair<std::string, std::string>>& macros,
+            const std::string& vertexName = {}, const std::string& fragmentName = {}) {
     Build b;
 
     slang::TargetDesc target;
@@ -102,11 +106,23 @@ Build build(slang::IGlobalSession* global, const std::string& path, const std::s
 
     std::vector<ComPtr<slang::IEntryPoint>> entries;
     std::vector<slang::IComponentType*> parts{b.module};
-    for (SlangInt32 i = 0; i < b.module->getDefinedEntryPointCount(); i++) {
-        ComPtr<slang::IEntryPoint> ep;
-        b.module->getDefinedEntryPoint(i, ep.writeRef());
-        entries.push_back(ep);
-        parts.push_back(ep.get());
+    if (vertexName.empty() && fragmentName.empty()) {
+        for (SlangInt32 i = 0; i < b.module->getDefinedEntryPointCount(); i++) {
+            ComPtr<slang::IEntryPoint> ep;
+            b.module->getDefinedEntryPoint(i, ep.writeRef());
+            entries.push_back(ep);
+            parts.push_back(ep.get());
+        }
+    } else {
+        // Only the two named: an entry point that another one calls cannot be
+        // an entry point of the same program.
+        for (const std::string& name : {vertexName, fragmentName}) {
+            ComPtr<slang::IEntryPoint> ep;
+            if (SLANG_FAILED(b.module->findEntryPointByName(name.c_str(), ep.writeRef())) || !ep)
+                throw CompileError(path + ": no entry point named " + name);
+            entries.push_back(ep);
+            parts.push_back(ep.get());
+        }
     }
 
     ComPtr<slang::IComponentType> composed;
@@ -127,9 +143,12 @@ Build build(slang::IGlobalSession* global, const std::string& path, const std::s
     if (!b.layout) throw CompileError(b.diagnostics);
 
     for (SlangUInt i = 0; i < b.layout->getEntryPointCount(); i++) {
-        SlangStage stage = b.layout->getEntryPointByIndex(i)->getStage();
-        if (stage == SLANG_STAGE_VERTEX && b.vertexIndex < 0) b.vertexIndex = (int)i;
-        if (stage == SLANG_STAGE_FRAGMENT && b.fragmentIndex < 0) b.fragmentIndex = (int)i;
+        auto* entry = b.layout->getEntryPointByIndex(i);
+        const SlangStage stage = entry->getStage();
+        const std::string name = entry->getName() ? entry->getName() : "";
+        auto wanted = [&](const std::string& asked) { return asked.empty() || asked == name; };
+        if (stage == SLANG_STAGE_VERTEX && b.vertexIndex < 0 && wanted(vertexName)) b.vertexIndex = (int)i;
+        if (stage == SLANG_STAGE_FRAGMENT && b.fragmentIndex < 0 && wanted(fragmentName)) b.fragmentIndex = (int)i;
     }
     if (b.vertexIndex < 0 || b.fragmentIndex < 0)
         throw CompileError(path + ": needs one [shader(\"vertex\")] and one "
@@ -233,6 +252,164 @@ void collectVertexInputs(slang::VariableLayoutReflection* var, uint32_t base,
     out.push_back(in);
 }
 
+// ---- Watches in the vertex stage -------------------------------------------
+//
+// A vertex shader cannot write to the watch images at a pixel, so what it
+// watches is handed to the fragment stage as extra outputs. The shader's own
+// entry points cannot be given more outputs from inside, so gpuspy writes an
+// entry point around each: the vertex one adds the outputs, the fragment one
+// writes what arrives to the watch images and then runs the shader's own.
+
+// The 32-bit constants of a SPIR-V module.
+std::vector<uint32_t> constantsOf(const std::vector<uint32_t>& code) {
+    const uint32_t opConstant = 43;
+    std::vector<uint32_t> out;
+    for (size_t i = 5; i < code.size();) {
+        const uint32_t op = code[i] & 0xffff, words = code[i] >> 16;
+        if (words == 0 || i + words > code.size()) break;
+        if (op == opConstant && words == 4) out.push_back(code[i + 3]);
+        i += words;
+    }
+    return out;
+}
+
+std::string fullName(slang::TypeReflection* type) {
+    ComPtr<slang::IBlob> name;
+    if (!type || SLANG_FAILED(type->getFullName(name.writeRef()))) return {};
+    return blobText(name);
+}
+
+// An entry point as it has to be written again to call it: its parameters
+// as declarations and as arguments.
+struct Signature {
+    std::string name;
+    std::string parameters; // "VertexInput input, uint id : SV_VERTEXID"
+    std::string arguments;  // "input, id"
+    std::string result;     // "VertexOutput", or "void"
+    std::string semantic;   // of the result, with " : " in front; empty if none
+};
+
+std::string semanticOf(slang::VariableLayoutReflection* var) {
+    const char* name = var ? var->getSemanticName() : nullptr;
+    if (!name || !*name) return {};
+    const size_t index = var->getSemanticIndex();
+    return std::string(" : ") + name + (index ? std::to_string(index) : "");
+}
+
+Signature signatureOf(slang::EntryPointReflection* entry, const std::string& path) {
+    auto* function = entry->getFunction();
+    Signature out;
+    out.name = entry->getName() ? entry->getName() : "";
+    auto fail = [&](const std::string& what) {
+        return CompileError(path + ": a watch in the vertex shader needs gpuspy to call '" + out.name +
+                            "' from an entry point of its own, and it cannot write that: " + what);
+    };
+    if (!function || out.name.empty()) throw fail("the entry point cannot be looked at");
+    out.result = fullName(function->getReturnType());
+    if (out.result.empty()) throw fail("its result has no type name");
+    out.semantic = semanticOf(entry->getResultVarLayout());
+    for (unsigned i = 0; i < entry->getParameterCount(); i++) {
+        auto* layout = entry->getParameterByIndex(i);
+        auto* variable = layout->getVariable();
+        const std::string name = variable && variable->getName() ? variable->getName() : "";
+        const std::string type = variable ? fullName(variable->getType()) : "";
+        if (name.empty() || type.empty()) throw fail("parameter " + std::to_string(i + 1) + " has no name or type");
+        const char* direction = variable->findModifier(slang::Modifier::InOut) ? "inout "
+                              : variable->findModifier(slang::Modifier::Out)   ? "out "
+                                                                               : "";
+        out.parameters += direction + type + " " + name + semanticOf(layout) + ", ";
+        out.arguments += std::string(i ? ", " : "") + name;
+    }
+    return out;
+}
+
+// The locations an entry point's varyings of one direction occupy, sorted.
+// Parameters gpuspy added itself are left out.
+void collectLocations(slang::VariableLayoutReflection* var, uint32_t base, slang::ParameterCategory category,
+                      std::vector<uint32_t>& out) {
+    if (!var) return;
+    auto* type = var->getTypeLayout();
+    const uint32_t size = (uint32_t)type->getSize(category);
+    if (size == 0) return;
+    const uint32_t location = base + (uint32_t)var->getOffset(category);
+    if (type->getKind() == slang::TypeReflection::Kind::Struct) {
+        for (unsigned i = 0; i < type->getFieldCount(); i++)
+            collectLocations(type->getFieldByIndex(i), location, category, out);
+        return;
+    }
+    for (uint32_t i = 0; i < size; i++) out.push_back(location + i);
+}
+
+std::vector<uint32_t> locationsOf(slang::EntryPointReflection* entry, slang::ParameterCategory category) {
+    std::vector<uint32_t> out;
+    for (unsigned i = 0; i < entry->getParameterCount(); i++) {
+        auto* parameter = entry->getParameterByIndex(i);
+        const char* name = parameter->getName();
+        if (name && (!strcmp(name, "gpuspy_out") || !strcmp(name, "gpuspy_in"))) continue;
+        collectLocations(parameter, 0, category, out);
+    }
+    collectLocations(entry->getResultVarLayout(), 0, category, out);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// What ties the two stages together and to the mesh and the targets. The
+// entry points gpuspy writes must leave all of it where the shader put it.
+struct Interface {
+    std::vector<uint32_t> vertexIn, vertexOut, fragmentIn, fragmentOut;
+    bool operator==(const Interface& o) const {
+        return vertexIn == o.vertexIn && vertexOut == o.vertexOut && fragmentIn == o.fragmentIn &&
+               fragmentOut == o.fragmentOut;
+    }
+};
+
+Interface interfaceOf(const Build& b) {
+    using Category = slang::ParameterCategory;
+    auto* vertex = b.layout->getEntryPointByIndex(b.vertexIndex);
+    auto* fragment = b.layout->getEntryPointByIndex(b.fragmentIndex);
+    return {locationsOf(vertex, Category::VaryingInput), locationsOf(vertex, Category::VaryingOutput),
+            locationsOf(fragment, Category::VaryingInput), locationsOf(fragment, Category::VaryingOutput)};
+}
+
+const char* const kVertexWrapper = "gpuspyVertexMain";
+const char* const kFragmentWrapper = "gpuspyFragmentMain";
+
+// The two entry points gpuspy adds, as source to put after the shader's.
+// `location` is the first location free in both stages.
+std::string wrapperSource(const Signature& vertex, const Signature& fragment, uint32_t location) {
+    const std::string at = "[[vk::location(" + std::to_string(location) + ")]] ";
+    const bool vertexVoid = vertex.result == "void", fragmentVoid = fragment.result == "void";
+    std::string out = "\n// ---- added by gpuspy: takes what the vertex stage watches to the pixels ----\n";
+    // The shader's own outputs come first, so that they keep their locations.
+    out += std::string("[shader(\"vertex\")]\nvoid ") + kVertexWrapper + "(" + vertex.parameters;
+    if (!vertexVoid) out += "out " + vertex.result + " gpuspy_result" + vertex.semantic + ", ";
+    out += at + "out GpuspyVaryings gpuspy_out)\n{\n    gpuspyVertexBegin();\n    ";
+    if (!vertexVoid) out += "gpuspy_result = ";
+    out += vertex.name + "(" + vertex.arguments + ");\n    gpuspy_out = gpuspy_varyings;\n}\n\n";
+
+    out += std::string("[shader(\"fragment\")]\n") + fragment.result + " " + kFragmentWrapper + "(" +
+           fragment.parameters + at + "GpuspyVaryings gpuspy_in)" + fragment.semantic +
+           "\n{\n    gpuspyStoreVaryings(gpuspy_in);\n    ";
+    if (!fragmentVoid) out += "return ";
+    out += fragment.name + "(" + fragment.arguments + ");\n}\n";
+    return out;
+}
+
+// The shader's source with the [shader("vertex")] and [shader("fragment")]
+// in front of its entry points blanked out, which leaves them ordinary
+// functions: the compiler does not survive an entry point calling another.
+// Every line keeps its length, so messages still point at the right place.
+std::string withoutEntryPoints(const std::string& source) {
+    static const std::regex attribute(R"re(\[\s*shader\s*\(\s*"(vertex|fragment|pixel)"\s*\)\s*\])re");
+    std::string out = source;
+    for (std::sregex_iterator it(source.begin(), source.end(), attribute), end; it != end; ++it)
+        for (size_t i = 0; i < (size_t)it->length(); i++) {
+            char& c = out[(size_t)it->position() + i];
+            if (c != '\n') c = ' ';
+        }
+    return out;
+}
+
 bool isInternal(const char* name) {
     return name && std::string(name).rfind("gpuspy_", 0) == 0;
 }
@@ -273,12 +450,12 @@ ShaderProgram Compiler::compile(const std::string& path, const CompileOptions& o
     try {
         return compileProgram(impl_->global, path, options);
     } catch (const CompileError& e) {
-        // Slang reports a watch outside the fragment stage in terms of the
-        // helper function; say what it means for the user.
+        // Slang reports a watch in a stage that cannot have one in terms of
+        // the helper functions; say what it means for the user.
         std::string message = e.what();
         if (message.find("gpuspyFragCoord") != std::string::npos)
-            message += "\ngpuspy: WATCH, WATCH_AS and CAPTURE_IF can only be used in the fragment "
-                       "shader (and functions it calls).";
+            message += "\ngpuspy: WATCH, WATCH_AS and CAPTURE_IF can only be used in the vertex and "
+                       "the fragment shader (and functions they call).";
         throw CompileError(message);
     }
 }
@@ -353,15 +530,41 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
     out.path = path;
     out.columnMajor = options.columnMajor;
 
-    // Pass 1: find out what the shader watches and which descriptor sets it uses.
+    // Pass 1: find out what the shader watches, in which stage, and which
+    // descriptor sets it uses.
     uint32_t firstFreeSet = 0;
+    Interface original;
+    std::string wrappers;
+    uint32_t wrapperLocation = 0;
     {
-        Build probe = build(global, path, source, options, {{"GPUSPY", "1"}});
+        Build probe = build(global, path, source, options, {{"GPUSPY", "1"}, {"GPUSPY_PROBE", "1"}});
         for (SlangUInt i = 0; i < probe.layout->getHashedStringCount(); i++) {
             size_t size = 0;
             const char* chars = probe.layout->getHashedString(i, &size);
             Watch w;
             if (parseWatchKey(std::string(chars, size), w)) out.watches.push_back(w);
+        }
+        // A watch leaves its key in the code of each stage that reaches it
+        // in this build (see gpuspyStore).
+        bool anyVertex = false;
+        if (!out.watches.empty()) {
+            const std::vector<uint32_t> inVertex = constantsOf(spirvOf(probe, probe.vertexIndex));
+            const std::vector<uint32_t> inFragment = constantsOf(spirvOf(probe, probe.fragmentIndex));
+            for (auto& w : out.watches) {
+                w.vertex = std::find(inVertex.begin(), inVertex.end(), w.hash) != inVertex.end();
+                w.fragment = std::find(inFragment.begin(), inFragment.end(), w.hash) != inFragment.end();
+                anyVertex = anyVertex || w.vertex;
+            }
+        }
+        original = interfaceOf(probe);
+        if (anyVertex) {
+            uint32_t next = 0;
+            for (uint32_t location : original.vertexOut) next = std::max(next, location + 1);
+            for (uint32_t location : original.fragmentIn) next = std::max(next, location + 1);
+            wrapperLocation = next;
+            wrappers = wrapperSource(signatureOf(probe.layout->getEntryPointByIndex(probe.vertexIndex), path),
+                                     signatureOf(probe.layout->getEntryPointByIndex(probe.fragmentIndex), path),
+                                     wrapperLocation);
         }
         for (unsigned i = 0; i < probe.layout->getParameterCount(); i++) {
             auto* p = probe.layout->getParameterByIndex(i);
@@ -398,7 +601,47 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
                   {"GPUSPY_SET", std::to_string(out.spySet)},
                   {"GPUSPY_INDEX_TABLE", table}};
     }
-    Build b = build(global, path, source, options, macros);
+    uint32_t vertexWatches = 0;
+    if (!wrappers.empty()) {
+        // The vertex stage numbers its watches from 0; `slots` takes a key to
+        // that number and `layers` the number to the watch's layer.
+        std::string slots = "(", layers = "(";
+        for (auto& w : out.watches) {
+            if (!w.vertex) continue;
+            char entry[64];
+            snprintf(entry, sizeof entry, "h==0x%08xu?%uu:", w.hash, vertexWatches);
+            slots += entry;
+            snprintf(entry, sizeof entry, "s==%uu?%uu:", vertexWatches, w.layer);
+            layers += entry;
+            vertexWatches++;
+        }
+        macros.push_back({"GPUSPY_VERTEX_WATCHES", std::to_string(vertexWatches)});
+        macros.push_back({"GPUSPY_VERTEX_SLOT_TABLE", slots + "0xffffffffu)"});
+        macros.push_back({"GPUSPY_VERTEX_LAYER_TABLE", layers + "0xffffffffu)"});
+    }
+    Build b = wrappers.empty() ? build(global, path, source, options, macros)
+                               : build(global, path, withoutEntryPoints(source) + wrappers, options, macros,
+                                       kVertexWrapper, kFragmentWrapper);
+    // The entry points written around the shader's own must not have moved
+    // anything the mesh, the other stage or the targets rely on.
+    out.varyingLocations = original.vertexOut.empty() ? 0 : original.vertexOut.back() + 1;
+    if (!wrappers.empty()) {
+        // Entry points that are still there were not in this file, where
+        // gpuspy could have blanked them out.
+        if (b.module->getDefinedEntryPointCount() != 2)
+            throw CompileError(path + ": a watch in the vertex shader needs the vertex and the fragment "
+                                      "entry point to be written in this file, as [shader(\"vertex\")] and "
+                                      "[shader(\"fragment\")], not in a file it includes");
+        if (!(interfaceOf(b) == original))
+            throw CompileError(path + ": gpuspy could not add the outputs that carry the vertex shader's "
+                                      "watches without moving the shader's own inputs and outputs. Giving "
+                                      "every vertex output and fragment input a [[vk::location(n)]], or "
+                                      "none of them, usually helps; otherwise watch the value in the "
+                                      "fragment shader instead.");
+        // Two locations per watch, and one for every four of their kinds
+        // (see GpuspyVaryings).
+        out.varyingLocations = wrapperLocation + vertexWatches * 2 + (vertexWatches + 3) / 4;
+    }
 
     out.vertexSpirv = spirvOf(b, b.vertexIndex);
     out.fragmentSpirv = spirvOf(b, b.fragmentIndex);

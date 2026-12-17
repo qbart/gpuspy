@@ -15,6 +15,17 @@ Things known to be worth doing, not yet done.
   anyway; that has only been timed on a software renderer, where drawing is
   nearly all of the frame. What to do next depends on that measurement.
 
+## Watches
+
+- **Vertices that never reach the screen.** A watch in the vertex shader is
+  carried to the pixels as extra vertex outputs, so it only shows vertices of
+  visible triangles. A vertex whose position turns into NaN makes its triangles
+  vanish and takes its watches with it, which is the case one most wants to
+  catch. Seeing those needs the values kept per vertex (a storage buffer
+  written by the vertex shader) and statistics over vertices next to those
+  over pixels.
+- **Compute shaders.** Only the vertex and the fragment stage can watch.
+
 ## Looked at and left alone
 
 - **Reducing the statistics a second time on the GPU.** The statistics shader

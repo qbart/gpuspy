@@ -1,0 +1,16 @@
+// A sphere whose rings move in and out; see vertex.slang for the watches.
+{
+  "shader": "vertex.slang",
+  "size": [512, 512],
+  "mesh": "sphere",
+  "clearColor": [0.02, 0.02, 0.03, 1],
+  "frames": 120,
+
+  "camera": { "distance": 3.2, "yaw": 30, "pitch": 20, "fov": 45 },
+
+  "inputs": {
+    "camera.viewProj": "@viewProj",
+    "camera.model": "@model",
+    "camera.time": "@time"
+  }
+}

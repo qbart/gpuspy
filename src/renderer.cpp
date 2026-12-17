@@ -106,6 +106,17 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         if (layers > gpu_.properties.limits.maxImageArrayLayers)
             throw GpuError("the shader has " + std::to_string(layers) + " watches but this device "
                            "supports at most " + std::to_string(gpu_.properties.limits.maxImageArrayLayers));
+        // A location holds four components, and the limits count components.
+        const uint32_t locations = std::min(gpu_.properties.limits.maxVertexOutputComponents,
+                                            gpu_.properties.limits.maxFragmentInputComponents) / 4;
+        if (program_.varyingLocations > locations) {
+            size_t vertexWatches = 0;
+            for (auto& watch : program_.watches) vertexWatches += watch.vertex;
+            throw GpuError("the vertex shader would need " + std::to_string(program_.varyingLocations) +
+                           " outputs, " + std::to_string(vertexWatches) + " of its watches included, but " +
+                           "this device passes at most " + std::to_string(locations) +
+                           " to the fragment shader; watch fewer values in the vertex shader at a time");
+        }
         for (auto& p : program_.params)
             if (p.kind == ParamKind::Unsupported)
                 throw GpuError("shader parameter '" + p.name + "' of type '" + p.typeName +

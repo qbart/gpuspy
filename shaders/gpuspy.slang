@@ -14,9 +14,14 @@
 //   - the macros are used inside a module that is brought in with `import`,
 //     because macros do not cross module boundaries.
 //
-// Limits for now: fragment shaders only. Each watch keeps one value per pixel,
-// so inside a loop the last iteration wins, and a watch in a branch only has
-// a value where the branch ran.
+// A watch in the vertex shader (or a function it calls) shows the value as
+// the pixels receive it, and only where the triangle is visible: a float
+// blended across each triangle, the way any output of the vertex shader is;
+// an int, uint or bool as the triangle's first vertex had it.
+//
+// Limits for now: each watch keeps one value per pixel, so inside a loop the
+// last iteration wins, and a watch in a branch only has a value where the
+// branch ran.
 
 #ifndef GPUSPY_SLANG
 #define GPUSPY_SLANG
@@ -29,13 +34,20 @@
 
 #else
 
-// The host compiles twice: once to discover the watches and the descriptor
-// sets in use, then again with these two defined.
+// The host compiles twice: once with GPUSPY_PROBE to discover the watches,
+// the stage each is in and the descriptor sets in use, then again with these
+// defined:
+//   GPUSPY_SET                 descriptor set of the watch images
+//   GPUSPY_INDEX_TABLE         expression over `h`: key hash -> layer
+// and, when the vertex stage watches anything:
+//   GPUSPY_VERTEX_WATCHES      how many watches it has
+//   GPUSPY_VERTEX_SLOT_TABLE   expression over `h`: key hash -> 0..count-1
+//   GPUSPY_VERTEX_LAYER_TABLE  expression over `s`: that number -> layer
 #ifndef GPUSPY_SET
 #define GPUSPY_SET 31
 #endif
 #ifndef GPUSPY_INDEX_TABLE
-#define GPUSPY_INDEX_TABLE 0xffffffffu      // expression over `h`: key hash -> layer
+#define GPUSPY_INDEX_TABLE 0xffffffffu
 #endif
 
 struct GpuspyParams
@@ -66,14 +78,83 @@ float4 gpuspyFragCoord()
     return spirv_asm { result:$$float4 = OpLoad builtin(FragCoord:float4); };
 }
 
-void gpuspyStore(uint keyHash, uint kind, uint components, float4 value)
+// Writes one watch at the pixel being shaded.
+void gpuspyStoreLayer(uint layer, uint meta, float4 value)
 {
     if (gpuspy_params.enabled == 0) return;
-    uint layer = gpuspyLayerOf(keyHash);
     if (layer >= gpuspy_params.layerCount) return;
     int3 at = int3(int2(gpuspyFragCoord().xy), int(layer));
     gpuspy_values[at] = value;
-    gpuspy_meta[at]   = (kind << 8) | components;
+    gpuspy_meta[at]   = meta;
+}
+
+#ifdef GPUSPY_VERTEX_WATCHES
+
+// What the vertex stage watched, on its way to the pixels. The host adds an
+// entry point around the shader's own for each stage: the vertex one outputs
+// this, the fragment one receives it and writes it to the watch images.
+struct GpuspyVaryings
+{
+    // Every value twice: blended across the triangle, which is right for
+    // floats, and as the triangle's first vertex had it, for whole numbers and
+    // bools. Which of the two is used depends on the kind.
+    float4 blended[GPUSPY_VERTEX_WATCHES];
+    nointerpolation float4 first[GPUSPY_VERTEX_WATCHES];
+    // (kind << 8) | components for each, four to a vector; 0 where the watch
+    // did not run. Also that of the first vertex.
+    nointerpolation uint4 meta[(GPUSPY_VERTEX_WATCHES + 3) / 4];
+};
+
+static GpuspyVaryings gpuspy_varyings;
+
+uint gpuspyVertexSlotOf(uint h)  { return GPUSPY_VERTEX_SLOT_TABLE; }
+uint gpuspyVertexLayerOf(uint s) { return GPUSPY_VERTEX_LAYER_TABLE; }
+
+void gpuspyVertexBegin()
+{
+    gpuspy_varyings = (GpuspyVaryings)0;
+}
+
+void gpuspyStoreVaryings(GpuspyVaryings v)
+{
+    for (uint s = 0; s < GPUSPY_VERTEX_WATCHES; s++)
+    {
+        uint meta = v.meta[s / 4][s % 4];
+        if (meta == 0) continue;
+        bool blend = (meta >> 8) == kGpuspyFloat;
+        gpuspyStoreLayer(gpuspyVertexLayerOf(s), meta, blend ? v.blended[s] : v.first[s]);
+    }
+}
+
+#endif // GPUSPY_VERTEX_WATCHES
+
+void gpuspyStoreVertex(uint keyHash, uint meta, float4 value)
+{
+#ifdef GPUSPY_VERTEX_WATCHES
+    uint slot = gpuspyVertexSlotOf(keyHash);
+    if (slot >= GPUSPY_VERTEX_WATCHES) return;
+    gpuspy_varyings.blended[slot] = value;
+    gpuspy_varyings.first[slot] = value;
+    gpuspy_varyings.meta[slot / 4][slot % 4] = meta;
+#endif
+}
+
+void gpuspyStore(uint keyHash, uint kind, uint components, float4 value)
+{
+#ifdef GPUSPY_PROBE
+    // Never run. It keeps the key in the compiled code of every stage that
+    // reaches this watch, which is how the host tells where a watch is.
+    gpuspy_meta[int3(0, 0, 0)] = keyHash;
+#else
+    uint meta = (kind << 8) | components;
+    __stage_switch
+    {
+    case vertex:
+        gpuspyStoreVertex(keyHash, meta, value);
+    case fragment:
+        gpuspyStoreLayer(gpuspyLayerOf(keyHash), meta, value);
+    }
+#endif
 }
 
 void gpuspyWatch(uint k, float  v) { gpuspyStore(k, kGpuspyFloat, 1, float4(v, 0, 0, 0)); }

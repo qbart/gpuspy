@@ -260,7 +260,8 @@ void describe(const ShaderProgram& program) {
 
     printf("\nwatches:\n");
     for (auto& w : program.watches)
-        printf("  line %-5u %s%s\n", w.line, w.trigger ? "capture if: " : "", w.name.c_str());
+        printf("  line %-5u %s%s%s\n", w.line, w.trigger ? "capture if: " : "", w.name.c_str(),
+               w.vertex && w.fragment ? "   (vertex and fragment shader)" : w.vertex ? "   (vertex shader)" : "");
     if (program.watches.empty()) printf("  (none)\n");
 }
 
@@ -519,11 +520,15 @@ int check(Host& host, const std::string& projectPath, uint32_t frames) {
                 }
                 compared++;
                 const std::string name = layer < 0 ? "color" : full.watches[layer].watch.name;
+                // A whole number often lands exactly between two bytes, where
+                // either is right, and then does so over large areas.
+                const bool ties = layer >= 0 && (full.watches[layer].kind == WatchKind::Int ||
+                                                 full.watches[layer].kind == WatchKind::Uint);
                 if (wrong) {
                     if (++problems <= 20)
                         printf("  DIFFERS %s, picture of %s: %zu of %zu bytes differ by more than 1\n",
                                where.c_str(), name.c_str(), wrong, pixels * 4);
-                } else if (off > pixels * 4 / 50 && ++problems <= 20) {
+                } else if (!ties && off > pixels * 4 / 50 && ++problems <= 20) {
                     printf("  DIFFERS %s, picture of %s: %zu of %zu bytes are off by 1\n", where.c_str(),
                            name.c_str(), off, pixels * 4);
                 }
