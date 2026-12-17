@@ -97,8 +97,9 @@ struct Pass : Placed {
     std::string name = "main";
     std::string shader;          // resolved path
     bool columnMajor = false;
-    uint32_t meshletVertices = 64;   // the most a meshlet of the mesh holds
-    uint32_t meshletTriangles = 124;
+    uint32_t meshletVertices = 0;    // the most a meshlet of the mesh holds; 0: what the pass's mesh
+    uint32_t meshletTriangles = 0;   // shader hands on at a time, or 64 and 124 without one
+    uint32_t meshGroups = 0;         // groups a mesh shader pass starts; 0: enough for every meshlet
     RenderSettings render;
     Camera camera;
     std::vector<InputBinding> inputs;

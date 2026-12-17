@@ -85,6 +85,10 @@ public:
     // depthTarget() of a renderer that runs earlier in the frame. That
     // renderer has to outlive this one's use of it.
     void setTexture(const std::string& name, const Image& image, Wrap wrap = Wrap::Repeat);
+    // How many groups of the task shader, or of the mesh shader when there
+    // is none, a draw starts. One until told otherwise.
+    void setMeshGroups(uint32_t groups);
+    uint32_t meshGroups() const { return meshGroups_; }
     // Fills a StructuredBuffer: `bytes` of elements laid out as the shader
     // declares them (see buffers.h). Until then it holds one element of zeros.
     void setBuffer(const std::string& name, const void* data, size_t bytes);
@@ -181,6 +185,8 @@ private:
     VkShaderModule vertexModule_ = VK_NULL_HANDLE, fragmentModule_ = VK_NULL_HANDLE;
     VkShaderModule hullModule_ = VK_NULL_HANDLE, domainModule_ = VK_NULL_HANDLE; // with tessellation
     VkShaderModule geometryModule_ = VK_NULL_HANDLE;
+    VkShaderModule meshModule_ = VK_NULL_HANDLE, taskModule_ = VK_NULL_HANDLE;
+    uint32_t meshGroups_ = 1;
     std::set<std::string> unplaced_; // acceleration structures setRays() was not called for yet
     VkShaderModule fragmentEarlyModule_ = VK_NULL_HANDLE;
     VkShaderModule computeModule_ = VK_NULL_HANDLE;

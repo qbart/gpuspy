@@ -272,6 +272,11 @@ void readPass(Object& o, Pass& p, const std::string& directory, const std::strin
         count("triangles", p.meshletTriangles, 100000);
         m.finish();
     }
+    if (auto* groups = o.get("groups")) {
+        if (!groups->is_number_unsigned() || groups->get<uint64_t>() < 1 || groups->get<uint64_t>() > 0xffffffffull)
+            o.fail("groups", "must be a whole number of 1 or more");
+        p.meshGroups = groups->get<uint32_t>();
+    }
 
     if (auto* camera = o.get("camera")) {
         Object c(*camera, where + ": camera");
@@ -448,7 +453,7 @@ bool parsePassOutput(const std::string& text, std::string& pass, bool& depth) {
 const std::vector<std::string>& builtinNames() {
     static const std::vector<std::string> names = {
         "time", "deltaTime", "frame", "resolution", "model", "view", "proj", "viewProj",
-        "modelViewProj", "invViewProj", "cameraPosition"};
+        "modelViewProj", "invViewProj", "cameraPosition", "meshletCount"};
     return names;
 }
 
@@ -457,6 +462,10 @@ std::vector<double> builtinValue(const Pass& p, const FrameTime& t, const std::s
     if (name == "deltaTime") return {t.deltaTime};
     if (name == "frame") return {(double)t.frame};
     if (name == "resolution") return {(double)p.render.width, (double)p.render.height};
+    // (A session works this one out once and keeps it.)
+    if (name == "meshletCount")
+        return {(double)buildMeshlets(loadPassMesh(p), p.meshletVertices ? p.meshletVertices : 64,
+                                      p.meshletTriangles ? p.meshletTriangles : 124).count()};
 
     Vec3 eye = cameraPosition(p);
     if (name == "cameraPosition") return {eye.x, eye.y, eye.z};

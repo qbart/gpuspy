@@ -261,8 +261,82 @@ Meshlets buildMeshlets(const MeshData& mesh, uint32_t maxVertices, uint32_t maxT
         firstTriangle = (uint32_t)out.triangles.size();
         current++;
     };
-    for (size_t t = 0; t + 2 < mesh.indices.size(); t += 3) {
+    // Triangles that are near each other should end up together, whatever
+    // order the mesh has them in: they are taken along a curve that winds
+    // through space without long jumps (by the Morton code of their middles).
+    const size_t triangleCount = mesh.indices.size() / 3;
+    std::vector<uint32_t> order(triangleCount);
+    for (size_t i = 0; i < triangleCount; i++) order[i] = (uint32_t)i;
+    if (position && position->components >= 1 && mesh.vertexCount > 0) {
+        float low[3] = {0, 0, 0}, high[3] = {0, 0, 0};
+        const uint32_t axes = std::min(position->components, 3u);
+        for (uint32_t axis = 0; axis < axes; axis++) {
+            low[axis] = high[axis] = position->data[axis];
+            for (uint32_t v = 0; v < mesh.vertexCount; v++) {
+                const float value = position->data[(size_t)v * position->components + axis];
+                low[axis] = std::min(low[axis], value);
+                high[axis] = std::max(high[axis], value);
+            }
+        }
+        auto spread = [](uint32_t bits) { // ten bits, two zeros after each
+            bits &= 0x3ff;
+            bits = (bits | (bits << 16)) & 0x030000ff;
+            bits = (bits | (bits << 8)) & 0x0300f00f;
+            bits = (bits | (bits << 4)) & 0x030c30c3;
+            return (bits | (bits << 2)) & 0x09249249;
+        };
+        std::vector<uint32_t> code(triangleCount, 0);
+        for (size_t t = 0; t < triangleCount; t++)
+            for (uint32_t axis = 0; axis < axes; axis++) {
+                float middle = 0;
+                for (int corner = 0; corner < 3; corner++)
+                    middle += position->data[(size_t)mesh.indices[t * 3 + corner] * position->components + axis] / 3;
+                const float extent = high[axis] - low[axis];
+                const float along = extent > 0 ? (middle - low[axis]) / extent : 0;
+                code[t] |= spread((uint32_t)std::min(std::max(along * 1023.0f, 0.0f), 1023.0f)) << axis;
+            }
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return code[a] < code[b]; });
+    }
+    // The curve does jump now and then. A meshlet that would reach much
+    // farther than one of its number of triangles should is ended early.
+    auto corner = [&](uint32_t vertex, uint32_t axis) {
+        return position && axis < position->components ? position->data[(size_t)vertex * position->components + axis] : 0.0f;
+    };
+    double area = 0;
+    for (size_t t = 0; t < triangleCount; t++) {
+        Vec3 p[3];
+        for (int i = 0; i < 3; i++)
+            p[i] = {corner(mesh.indices[t * 3 + i], 0), corner(mesh.indices[t * 3 + i], 1), corner(mesh.indices[t * 3 + i], 2)};
+        const Vec3 n = cross(p[1] - p[0], p[2] - p[0]);
+        area += 0.5 * std::sqrt(dot(n, n));
+    }
+    const double perMeshlet = triangleCount ? area / triangleCount * std::min(maxTriangles, maxVertices * 3 / 2) : 0;
+    const float reach = 2.0f * (float)std::sqrt(perMeshlet);
+    float low[3] = {0, 0, 0}, high[3] = {0, 0, 0};
+    for (uint32_t triangle : order) {
+        const size_t t = (size_t)triangle * 3;
         const uint32_t corners[3] = {mesh.indices[t], mesh.indices[t + 1], mesh.indices[t + 2]};
+        const bool empty = out.triangles.size() == firstTriangle;
+        float wouldLow[3], wouldHigh[3], diagonal = 0;
+        for (uint32_t axis = 0; axis < 3; axis++) {
+            wouldLow[axis] = empty ? corner(corners[0], axis) : low[axis];
+            wouldHigh[axis] = empty ? corner(corners[0], axis) : high[axis];
+            for (int i = 0; i < 3; i++) {
+                wouldLow[axis] = std::min(wouldLow[axis], corner(corners[i], axis));
+                wouldHigh[axis] = std::max(wouldHigh[axis], corner(corners[i], axis));
+            }
+            diagonal += (wouldHigh[axis] - wouldLow[axis]) * (wouldHigh[axis] - wouldLow[axis]);
+        }
+        if (!empty && reach > 0 && std::sqrt(diagonal) > reach) {
+            finish();
+            for (uint32_t axis = 0; axis < 3; axis++) {
+                wouldLow[axis] = wouldHigh[axis] = corner(corners[0], axis);
+                for (int i = 1; i < 3; i++) {
+                    wouldLow[axis] = std::min(wouldLow[axis], corner(corners[i], axis));
+                    wouldHigh[axis] = std::max(wouldHigh[axis], corner(corners[i], axis));
+                }
+            }
+        }
         uint32_t fresh = 0;
         for (int i = 0; i < 3; i++) {
             bool seen = owner[corners[i]] == current;
@@ -270,8 +344,18 @@ Meshlets buildMeshlets(const MeshData& mesh, uint32_t maxVertices, uint32_t maxT
             fresh += !seen;
         }
         if ((uint32_t)out.vertices.size() - firstVertex + fresh > maxVertices ||
-            (uint32_t)out.triangles.size() - firstTriangle + 1 > maxTriangles)
+            (uint32_t)out.triangles.size() - firstTriangle + 1 > maxTriangles) {
             finish();
+            // It starts over with this triangle alone.
+            for (uint32_t axis = 0; axis < 3; axis++) {
+                wouldLow[axis] = wouldHigh[axis] = corner(corners[0], axis);
+                for (int i = 1; i < 3; i++) {
+                    wouldLow[axis] = std::min(wouldLow[axis], corner(corners[i], axis));
+                    wouldHigh[axis] = std::max(wouldHigh[axis], corner(corners[i], axis));
+                }
+            }
+        }
+        for (uint32_t axis = 0; axis < 3; axis++) low[axis] = wouldLow[axis], high[axis] = wouldHigh[axis];
         uint32_t packed = 0;
         for (int i = 0; i < 3; i++) {
             if (owner[corners[i]] != current) {

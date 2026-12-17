@@ -99,8 +99,22 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         const uint32_t layers = (uint32_t)program_.watches.size();
         const bool watching = layers > 0;
         const bool compute = program_.compute();
-        stages_ = compute ? VK_SHADER_STAGE_COMPUTE_BIT
-                          : VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        const bool meshed = program_.meshed();
+        stages_ = compute  ? VK_SHADER_STAGE_COMPUTE_BIT
+                  : meshed ? VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT
+                           : VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        if (meshed) {
+            const bool task = !program_.taskSpirv.empty();
+            if (task) stages_ |= VK_SHADER_STAGE_TASK_BIT_EXT;
+            if (!gpu_.meshShader || (task && !gpu_.taskShader))
+                throw GpuError(std::string("the shader has a ") + (gpu_.meshShader ? "task" : "mesh") +
+                               " shader, and this device (" + gpu_.deviceName + ") has none (VK_EXT_mesh_shader)");
+            if (program_.meshVertices > gpu_.maxMeshVertices || program_.meshPrimitives > gpu_.maxMeshPrimitives)
+                throw GpuError("the mesh shader hands on up to " + std::to_string(program_.meshVertices) +
+                               " vertices and " + std::to_string(program_.meshPrimitives) +
+                               " primitives at a time; this device takes at most " +
+                               std::to_string(gpu_.maxMeshVertices) + " and " + std::to_string(gpu_.maxMeshPrimitives));
+        }
         if (program_.tessellated()) {
             stages_ |= VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
             if (!gpu_.tessellation)
@@ -133,7 +147,8 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                            "supports at most " + std::to_string(gpu_.properties.limits.maxImageArrayLayers));
         // A location holds four components, and the limits count components.
         const auto& limits = gpu_.properties.limits;
-        const uint32_t outputs = program_.geometry()     ? limits.maxGeometryOutputComponents
+        const uint32_t outputs = program_.meshed()       ? limits.maxFragmentInputComponents
+                                 : program_.geometry()   ? limits.maxGeometryOutputComponents
                                  : program_.tessellated() ? limits.maxTessellationEvaluationOutputComponents
                                                           : limits.maxVertexOutputComponents;
         const uint32_t locations = std::min(outputs, limits.maxFragmentInputComponents) / 4;
@@ -443,15 +458,24 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
             }
             vertexAttributes_.push_back({input.location, it->second, floatFormat(stream->components), 0});
         }
-        indexCount_ = (uint32_t)mesh.indices.size();
-        indexBuffer_ = gpu_.createBuffer(mesh.indices.size() * sizeof(uint32_t),
-                                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-        memcpy(indexBuffer_.mapped, mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
+        // A mesh shader draws no mesh by itself: what it needs of one it
+        // reads from buffers.
+        if (!meshed) {
+            indexCount_ = (uint32_t)mesh.indices.size();
+            indexBuffer_ = gpu_.createBuffer(std::max<size_t>(mesh.indices.size(), 1) * sizeof(uint32_t),
+                                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+            memcpy(indexBuffer_.mapped, mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
+        }
 
         // Pipelines. When watching, a depth pre-pass runs first and the real
         // pass then tests for equal depth with early fragment tests, so exactly
         // the visible fragment of each pixel writes its watches.
-        vertexModule_ = createModule(gpu_, program_.vertexSpirv);
+        if (meshed) {
+            meshModule_ = createModule(gpu_, program_.meshSpirv);
+            if (!program_.taskSpirv.empty()) taskModule_ = createModule(gpu_, program_.taskSpirv);
+        } else {
+            vertexModule_ = createModule(gpu_, program_.vertexSpirv);
+        }
         fragmentModule_ = createModule(gpu_, program_.fragmentSpirv);
         if (program_.tessellated()) {
             hullModule_ = createModule(gpu_, program_.hullSpirv);
@@ -484,6 +508,8 @@ void Renderer::destroyAll() {
     if (hullModule_) vkDestroyShaderModule(device, hullModule_, nullptr);
     if (domainModule_) vkDestroyShaderModule(device, domainModule_, nullptr);
     if (geometryModule_) vkDestroyShaderModule(device, geometryModule_, nullptr);
+    if (meshModule_) vkDestroyShaderModule(device, meshModule_, nullptr);
+    if (taskModule_) vkDestroyShaderModule(device, taskModule_, nullptr);
     if (fragmentEarlyModule_) vkDestroyShaderModule(device, fragmentEarlyModule_, nullptr);
     if (computeModule_) vkDestroyShaderModule(device, computeModule_, nullptr);
     if (pipelineLayout_) vkDestroyPipelineLayout(device, pipelineLayout_, nullptr);
@@ -503,7 +529,7 @@ void Renderer::destroyAll() {
     for (Image* im : {&color_, &depth_, &watchValues_, &watchMeta_}) gpu_.destroy(*im);
     pipeline_ = depthPipeline_ = linePipeline_ = lineDepthPipeline_ = VK_NULL_HANDLE;
     vertexModule_ = fragmentModule_ = fragmentEarlyModule_ = computeModule_ = VK_NULL_HANDLE;
-    hullModule_ = domainModule_ = geometryModule_ = VK_NULL_HANDLE;
+    hullModule_ = domainModule_ = geometryModule_ = meshModule_ = taskModule_ = VK_NULL_HANDLE;
     pipelineLayout_ = VK_NULL_HANDLE;
     descriptorPool_ = VK_NULL_HANDLE;
     sampler_ = clampSampler_ = VK_NULL_HANDLE;
@@ -543,7 +569,9 @@ VkPipeline Renderer::createPipeline(VkShaderModule fragment, VkCompareOp depthCo
         info.pName = "main";
         stages.push_back(info);
     };
-    stage(VK_SHADER_STAGE_VERTEX_BIT, vertexModule_);
+    if (taskModule_) stage(VK_SHADER_STAGE_TASK_BIT_EXT, taskModule_);
+    if (meshModule_) stage(VK_SHADER_STAGE_MESH_BIT_EXT, meshModule_);
+    if (vertexModule_) stage(VK_SHADER_STAGE_VERTEX_BIT, vertexModule_);
     if (hullModule_) stage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, hullModule_);
     if (domainModule_) stage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, domainModule_);
     if (geometryModule_) stage(VK_SHADER_STAGE_GEOMETRY_BIT, geometryModule_);
@@ -604,8 +632,11 @@ VkPipeline Renderer::createPipeline(VkShaderModule fragment, VkCompareOp depthCo
     info.stageCount = (uint32_t)stages.size();
     info.pStages = stages.data();
     if (hullModule_) info.pTessellationState = &tessellation;
-    info.pVertexInputState = &vertexInput;
-    info.pInputAssemblyState = &assembly;
+    // Neither means anything to a mesh shader.
+    if (!meshModule_) {
+        info.pVertexInputState = &vertexInput;
+        info.pInputAssemblyState = &assembly;
+    }
     info.pViewportState = &viewportState;
     info.pRasterizationState = &raster;
     info.pMultisampleState = &multisample;
@@ -639,6 +670,14 @@ void Renderer::writeSamplerDescriptor(const ShaderParam& param, Wrap wrap) {
     write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     write.pImageInfo = &imageInfo;
     vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
+}
+
+void Renderer::setMeshGroups(uint32_t groups) {
+    if (groups > gpu_.maxMeshGroups)
+        throw GpuError("the pass would start " + std::to_string(groups) + " groups of its " +
+                       (taskModule_ ? "task" : "mesh") + " shader; this device starts at most " +
+                       std::to_string(gpu_.maxMeshGroups) + " in one draw");
+    meshGroups_ = groups;
 }
 
 void Renderer::setBuffer(const std::string& name, const void* data, size_t bytes) {
@@ -860,7 +899,7 @@ void Renderer::draw(VkCommandBuffer cmd) {
         VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cmd, i, 1, &vertexBuffers_[i].buffer, &offset);
     }
-    vkCmdBindIndexBuffer(cmd, indexBuffer_.buffer, 0, VK_INDEX_TYPE_UINT32);
+    if (indexBuffer_.buffer) vkCmdBindIndexBuffer(cmd, indexBuffer_.buffer, 0, VK_INDEX_TYPE_UINT32);
     for (uint32_t i = 0; i < sets_.size(); i++)
         if (sets_[i])
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, i, 1,
@@ -876,7 +915,8 @@ void Renderer::draw(VkCommandBuffer cmd) {
         if (spySet)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                                     program_.spySet, 1, &spySet, 0, nullptr);
-        vkCmdDrawIndexed(cmd, indexCount_, 1, 0, 0, 0);
+        if (meshModule_) vkCmdDrawMeshTasksEXT(cmd, meshGroups_, 1, 1);
+        else vkCmdDrawIndexed(cmd, indexCount_, 1, 0, 0, 0);
     };
     if (twoPass_) draw(wireframe_ ? lineDepthPipeline_ : depthPipeline_, spySetDisabled_);
     draw(wireframe_ ? linePipeline_ : pipeline_, spySetEnabled_);

@@ -66,7 +66,7 @@ struct VertexInput {
 };
 
 // The stages a shader can have, in the order they run.
-enum class Stage : uint32_t { Vertex, Hull, Domain, Geometry, Fragment, Compute, Count };
+enum class Stage : uint32_t { Vertex, Hull, Domain, Geometry, Task, Mesh, Fragment, Compute, Count };
 const char* stageName(Stage stage);
 
 struct Watch {
@@ -98,6 +98,12 @@ struct ShaderProgram {
     std::vector<uint32_t> fragmentSpirv;
     std::vector<uint32_t> hullSpirv, domainSpirv; // both or neither
     bool tessellated() const { return !hullSpirv.empty(); }
+    // A mesh shader stands in for the vertex shader and the stages after it,
+    // with a task shader in front if there is one.
+    std::vector<uint32_t> meshSpirv, taskSpirv;
+    bool meshed() const { return !meshSpirv.empty(); }
+    uint32_t meshVertices = 0, meshPrimitives = 0; // the most one run of the mesh shader hands on
+    uint32_t groupThreads = 1;          // threads in a group of the first of the two stages
     std::vector<uint32_t> geometrySpirv; // set when there is a geometry shader
     bool geometry() const { return !geometrySpirv.empty(); }
     std::string geometryInput;          // what it takes: "triangle", "line", "point", ...

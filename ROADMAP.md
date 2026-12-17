@@ -44,9 +44,10 @@ README). Not there yet:
 ## More shader stages
 
 A pass runs a vertex and a fragment shader, with a hull and a domain shader
-and a geometry shader between them if the shader has them, or a compute
-shader. A fragment or compute shader can trace rays. The rest, in the order
-they are planned:
+and a geometry shader between them if the shader has them; or a mesh shader,
+with a task shader if it has one, and a fragment shader; or a compute shader.
+A fragment or compute shader can trace rays. The rest, in the order they are
+planned:
 
 1. **Tessellation** (hull and domain shader): done, see the README. Left out:
    - Watches in the vertex and the hull shader of a tessellated shader. The
@@ -61,13 +62,23 @@ they are planned:
    - Watches in the stages before it.
    - Inputs other than triangles (points, lines, adjacency), which need the
      mesh drawn as something else.
-4. **Mesh and task shaders.** They read the mesh from buffers rather than
-   vertex inputs, so buffers as inputs come with them.
+4. **Mesh and task shaders**, with buffers as inputs: done, see the README.
+   Left out:
+   - Watches in the task shader, and watches of a meshlet the task shader
+     left out. Both need values kept per meshlet rather than per pixel, like
+     the vertices that never reach the screen under Watches.
+   - Watches for each vertex a mesh shader writes: they are kept for each run
+     of it.
+   - Better meshlets. Triangles are grouped along a curve through space,
+     which keeps them near each other but leaves ragged edges; there are no
+     cones for culling what faces away, and no levels of detail.
+   - Buffers a shader writes to.
 5. **The ray tracing pipeline** (ray generation, closest hit, miss, any hit).
    Every stage knows the pixel its ray was launched from, so a watch is kept
    per pixel; with bounces the last one wins.
 
-MoltenVK on macOS is expected to run tessellation only.
+MoltenVK on macOS is expected to run tessellation only. None of these has run
+on anything but a software renderer (llvmpipe) yet.
 
 ## Meshes and textures
 

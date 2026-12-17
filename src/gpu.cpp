@@ -1,5 +1,6 @@
 #include "gpu.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -221,6 +222,31 @@ Gpu::Gpu(const GpuOptions& options) {
     rayQuery = rayExtensions && has12.bufferDeviceAddress && hasStructures.accelerationStructure &&
                hasQueries.rayQuery;
     positionFetch = rayQuery && fetchExtension && hasFetch.rayTracingPositionFetch;
+    // Mesh and task shaders.
+    VkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    if (hasExtension(VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
+        VkPhysicalDeviceMeshShaderFeaturesEXT hasMesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        ask.pNext = &hasMesh;
+        vkGetPhysicalDeviceFeatures2(physical, &ask);
+        meshShader = hasMesh.meshShader;
+        taskShader = meshShader && hasMesh.taskShader;
+        VkPhysicalDeviceMeshShaderPropertiesEXT meshLimits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 properties2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        properties2.pNext = &meshLimits;
+        vkGetPhysicalDeviceProperties2(physical, &properties2);
+        maxMeshVertices = meshLimits.maxMeshOutputVertices;
+        maxMeshPrimitives = meshLimits.maxMeshOutputPrimitives;
+        maxMeshGroups = taskShader ? std::min(meshLimits.maxTaskWorkGroupCount[0], meshLimits.maxMeshWorkGroupCount[0])
+                                   : meshLimits.maxMeshWorkGroupCount[0];
+    }
+    if (meshShader) {
+        meshFeatures.meshShader = VK_TRUE;
+        meshFeatures.taskShader = taskShader;
+        meshFeatures.pNext = f2.pNext;
+        f2.pNext = &meshFeatures;
+    }
+
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR structures{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
@@ -251,6 +277,7 @@ Gpu::Gpu(const GpuOptions& options) {
         deviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
     }
     if (positionFetch) deviceExtensions.push_back(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME);
+    if (meshShader) deviceExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
     deviceInfo.enabledExtensionCount = (uint32_t)deviceExtensions.size();
     deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
     check(vkCreateDevice(physical, &deviceInfo, nullptr, &device), "creating the Vulkan device");

@@ -1,0 +1,34 @@
+// A sphere drawn by a mesh shader, meshlet by meshlet, with a task shader
+// that leaves out the ones above a cut that moves up and down; see
+// meshlets.slang.
+//   gpuspy view examples/meshlets/meshlets.json
+// It needs a device with mesh shaders (VK_EXT_mesh_shader).
+{
+  "shader": "meshlets.slang",
+  "size": [512, 512],
+  "clearColor": [0.02, 0.02, 0.03, 1],
+  "frames": 290,
+
+  "mesh": { "shape": "sphere", "radius": 1, "segments": 96 },
+  "model": { "spinY": 10 },
+
+  // The cut opens the mesh, so its inside shows.
+  "cull": "none",
+
+  "camera": { "distance": 4.4, "yaw": 25, "pitch": 24, "fov": 40 },
+
+  "inputs": {
+    "scene.viewProj": "@viewProj",
+    "scene.model": "@model",
+    "scene.time": "@time",
+    "scene.meshletCount": "@meshletCount",
+
+    "look.apart": 0.06,
+    "look.cut": 0.6,
+
+    "vertices": "@mesh.vertices",
+    "meshlets": "@mesh.meshlets",
+    "meshletVertices": "@mesh.meshletVertices",
+    "meshletTriangles": "@mesh.meshletTriangles"
+  }
+}

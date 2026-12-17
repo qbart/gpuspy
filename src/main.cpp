@@ -270,6 +270,14 @@ void describe(const ShaderProgram& program, bool gridShown = false) {
         if (!gridShown)
             printf("\ncompute shader: groups of %ux%ux%u threads, one thread for each cell of the pass's "
                    "\"size\"\n", program.threads[0], program.threads[1], program.threads[2]);
+    } else if (program.meshed()) {
+        const bool task = !program.taskSpirv.empty();
+        printf("\nmesh shader: hands on up to %u vertices and %u primitives each time it runs; the mesh is cut "
+               "into meshlets of that size unless \"meshlets\" says otherwise\n"
+               "  a draw %s for each meshlet, unless \"groups\" says how many groups to start\n",
+               program.meshVertices, program.meshPrimitives,
+               task ? ("starts one task shader thread, in groups of " + std::to_string(program.groupThreads) + ",").c_str()
+                    : "runs the mesh shader once");
     } else {
         printf("\nvertex inputs:\n");
         for (auto& v : program.vertexInputs) {

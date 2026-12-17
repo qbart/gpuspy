@@ -78,8 +78,8 @@ struct Meshlets {
     uint32_t count() const { return (uint32_t)(ranges.size() / 8); }
 };
 
-// Takes the triangles in the order the mesh has them and starts a new meshlet
-// whenever the next would not fit. At most 256 vertices each.
+// Takes the triangles so that neighbours come one after the other and starts
+// a new meshlet whenever the next would not fit. At most 256 vertices each.
 Meshlets buildMeshlets(const MeshData& mesh, uint32_t maxVertices = 64, uint32_t maxTriangles = 124);
 
 // Maps a shader vertex input to a stream name by its semantic or field name

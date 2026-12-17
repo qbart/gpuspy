@@ -16,6 +16,22 @@ std::vector<std::string> describeMesh(const std::string& name, const MeshData& m
     return lines;
 }
 
+std::string describeMeshShader(const ShaderProgram& program, uint32_t meshlets, uint32_t maxVertices,
+                               uint32_t maxTriangles, uint32_t groups) {
+    char text[320];
+    const bool task = !program.taskSpirv.empty();
+    if (task)
+        snprintf(text, sizeof text,
+                 "meshlets %u of up to %u vertices and %u triangles; %u group%s of %u task shader thread%s, which "
+                 "start the mesh shader",
+                 meshlets, maxVertices, maxTriangles, groups, groups == 1 ? "" : "s", program.groupThreads,
+                 program.groupThreads == 1 ? "" : "s");
+    else
+        snprintf(text, sizeof text, "meshlets %u of up to %u vertices and %u triangles; the mesh shader runs %u time%s",
+                 meshlets, maxVertices, maxTriangles, groups, groups == 1 ? "" : "s");
+    return text;
+}
+
 std::string describeCompute(const ShaderProgram& program, uint32_t width, uint32_t height) {
     const uint32_t* t = program.threads;
     const uint32_t groupsX = (width + t[0] - 1) / t[0], groupsY = (height + t[1] - 1) / t[1];
@@ -92,10 +108,25 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
         if (found == meshes.end()) found = meshes.emplace(&pass, loadPassMesh(pass)).first;
         return found->second;
     };
+    // How large the meshlets of a pass's mesh are: as the project says, else
+    // as large as the pass's mesh shader can hand on in one go.
+    auto meshletSizes = [&](const Pass& pass, uint32_t& vertices, uint32_t& triangles) {
+        const ShaderProgram& program = programs[(size_t)(&pass - project.passes.data())];
+        vertices = pass.meshletVertices ? pass.meshletVertices : program.meshed() ? std::min(program.meshVertices, 256u) : 64;
+        triangles = pass.meshletTriangles ? pass.meshletTriangles : program.meshed() ? program.meshPrimitives : 124;
+        if (program.meshed() && (vertices > program.meshVertices || triangles > program.meshPrimitives))
+            throw std::runtime_error("\"meshlets\" asks for up to " + std::to_string(vertices) + " vertices and " +
+                                     std::to_string(triangles) + " triangles in each, and the mesh shader hands on at "
+                                     "most " + std::to_string(program.meshVertices) + " and " +
+                                     std::to_string(program.meshPrimitives) + " at a time");
+    };
     auto meshletsOf = [&](const Pass& pass) -> const Meshlets& {
         auto found = meshlets.find(&pass);
-        if (found == meshlets.end())
-            found = meshlets.emplace(&pass, buildMeshlets(meshOf(pass), pass.meshletVertices, pass.meshletTriangles)).first;
+        if (found == meshlets.end()) {
+            uint32_t vertices, triangles;
+            meshletSizes(pass, vertices, triangles);
+            found = meshlets.emplace(&pass, buildMeshlets(meshOf(pass), vertices, triangles)).first;
+        }
         return found->second;
     };
 
@@ -119,6 +150,16 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
             }
             state.renderer = std::make_unique<Renderer>(gpu, program, mesh, pass.render);
             Renderer& renderer = *state.renderer;
+            if (program.meshed()) {
+                // One thread for each meshlet unless the pass says otherwise.
+                const uint32_t count = meshletsOf(pass).count();
+                const uint32_t groups = pass.meshGroups ? pass.meshGroups
+                                                        : (count + program.groupThreads - 1) / program.groupThreads;
+                renderer.setMeshGroups(groups);
+                uint32_t vertices, triangles;
+                meshletSizes(pass, vertices, triangles);
+                say("%s", describeMeshShader(program, count, vertices, triangles, groups).c_str());
+            }
             if (program.compute()) say("%s", describeCompute(program, pass.render.width, pass.render.height).c_str());
 
             // What the rays of a RaytracingAccelerationStructure can hit: the
@@ -364,7 +405,13 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                                                          "\" names the pass \"" + other + "\", which does not exist");
                             source.builtin = source.builtin.substr(dot + 1);
                         }
-                        builtinValue(*source.from, {}, source.builtin); // fails now if the name is unknown
+                        if (source.builtin == "meshletCount") {
+                            // Does not change, and takes the whole mesh to work out.
+                            source.numbers = {(double)meshletsOf(*source.from).count()};
+                            source.builtin.clear();
+                        } else {
+                            builtinValue(*source.from, {}, source.builtin); // fails now if the name is unknown
+                        }
                     }
                     state.sources.push_back(std::move(source));
                 } else {
@@ -402,7 +449,11 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
             }
             size_t carried = 0;
             for (auto& watch : program.watches) carried += watch.carried;
-            if (carried)
+            if (carried && program.carrier == Stage::Mesh)
+                say("note    %zu of the watches %s in the mesh shader; %s shown on the triangles each run of it "
+                    "made, as it was when the run ended",
+                    carried, carried == 1 ? "is" : "are", carried == 1 ? "it is" : "each is");
+            else if (carried)
                 say("note    %zu of the watches %s in the %s shader; %s shown where its triangles are "
                     "visible, floats blended across each triangle, other values as its first vertex had them",
                     carried, carried == 1 ? "is" : "are", stageName(program.carrier),

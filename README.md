@@ -14,12 +14,13 @@ WATCH(n);                       // a picture and min/max/mean of n
 CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 ```
 
-- **Watch anything.** `WATCH(x)` works in vertex, domain, geometry, fragment and compute
-  shaders and in the functions they call, on floats, ints, uints, bools and
-  vectors of them.
+- **Watch anything.** `WATCH(x)` works in vertex, domain, geometry, mesh,
+  fragment and compute shaders and in the functions they call, on floats,
+  ints, uints, bools and vectors of them.
 - **More than two stages.** A hull and a domain shader, a geometry shader, or
-  both, between the vertex and the fragment shader; rays traced inside a
-  fragment or compute shader against meshes the project file lists.
+  both, between the vertex and the fragment shader; a mesh shader with a task
+  shader in their place; rays traced inside a fragment or compute shader
+  against meshes the project file lists.
 - **A project is two text files.** A `.slang` shader and a `.json` file that
   says what to draw it on and where each input comes from: numbers, formulas,
   colours, textures, gradients, the output of another pass.
@@ -44,6 +45,7 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 - [Several passes](#several-passes)
 - [Tessellation](#tessellation)
 - [Geometry shaders](#geometry-shaders)
+- [Mesh shaders](#mesh-shaders)
 - [Ray queries](#ray-queries)
 - [Compute shaders](#compute-shaders)
 
@@ -76,10 +78,10 @@ Each is a folder under [`examples/`](examples) with a project file to open:
 | ![vertex](docs/example-vertex.png) | ![compute](docs/example-compute.png) | ![water](docs/example-water.png) |
 | Watches in the vertex shader. | A compute shader whose picture a second pass reads. | Waves on a plane of 300 by 300 segments, with a ripple texture. |
 
-| [tessellation](examples/tessellation) | [geometry](examples/geometry) | [rays](examples/rays) |
-|:---:|:---:|:---:|
-| ![tessellation](docs/example-tessellation.png) | ![geometry](docs/example-geometry.png) | ![rays](docs/example-rays.png) |
-| A hull and a domain shader cut 128 triangles finer near the camera. | A geometry shader moves the triangles of a sphere apart. | A fragment shader that traces rays: shadows and a mirror. |
+| [tessellation](examples/tessellation) | [geometry](examples/geometry) | [meshlets](examples/meshlets) | [rays](examples/rays) |
+|:---:|:---:|:---:|:---:|
+| ![tessellation](docs/example-tessellation.png) | ![geometry](docs/example-geometry.png) | ![meshlets](docs/example-meshlets.png) | ![rays](docs/example-rays.png) |
+| A hull and a domain shader cut 128 triangles finer near the camera. | A geometry shader moves the triangles of a sphere apart. | A mesh shader draws a sphere in meshlets; a task shader leaves some out. | A fragment shader that traces rays: shadows and a mirror. |
 
 ## Build
 
@@ -210,7 +212,7 @@ JSON, with comments allowed. This one is shortened from `examples/water`:
 
 | Key | What it sets | Without it |
 |---|---|---|
-| `"shader"` | The `.slang` file, relative to the project file: a vertex and a fragment shader, with a hull and a domain shader for [tessellation](#tessellation), or a [compute shader](#compute-shaders). | Required. |
+| `"shader"` | The `.slang` file, relative to the project file: a vertex and a fragment shader, with a hull and a domain shader for [tessellation](#tessellation) or a [mesh shader](#mesh-shaders) in place of the vertex shader, or a [compute shader](#compute-shaders). | Required. |
 | `"size"` | Width and height of the picture. | `[512, 512]` |
 | `"mesh"` | What is drawn, see [Meshes](#meshes). | `"sphere"` |
 | `"camera"` | `target`, `distance`, `yaw`, `pitch`, `fov` (degrees), `near`, `far`. | 3 away, yaw 30, pitch 20, fov 45 |
@@ -221,6 +223,7 @@ JSON, with comments allowed. This one is shortened from `examples/water`:
 | `"colorFormat"` | `rgba8`, `rgba8_srgb` or `rgba32f`. | `rgba8_srgb` |
 | `"cull"` | `back`, `front` or `none`. | `back` |
 | `"wireframe"` | `true` draws the edges of the triangles instead of filling them. | `false` |
+| `"meshlets"`, `"groups"` | How the mesh is cut up for a [mesh shader](#mesh-shaders), and how many groups of it a draw starts. | As the mesh shader needs. |
 | `"matrixLayout"` | `row` or `column`: how matrices are laid out in the shader's buffers. | `row` |
 | `"frames"`, `"fps"` | How many frames the project has, and how fast they play. | 1 frame, 60 a second |
 | `"passes"` | Several passes instead of one shader, see [Several passes](#several-passes). | |
@@ -305,7 +308,7 @@ value. `gpuspy inspect` lists the inputs a shader has.
 | Written as | What the shader gets |
 |---|---|
 | `0.5`, `[1.0, 0.95, 0.9, 1.0]` | Those numbers. A matrix is written row by row. |
-| `"@time"` | A value gpuspy computes every frame: `@time`, `@deltaTime`, `@frame`, `@resolution`, `@model`, `@view`, `@proj`, `@viewProj`, `@modelViewProj`, `@invViewProj`, `@cameraPosition`. With several passes, `"@shadow.viewProj"` is that of the pass `shadow`. |
+| `"@time"` | A value gpuspy computes every frame: `@time`, `@deltaTime`, `@frame`, `@resolution`, `@model`, `@view`, `@proj`, `@viewProj`, `@modelViewProj`, `@invViewProj`, `@cameraPosition`, `@meshletCount`. With several passes, `"@shadow.viewProj"` is that of the pass `shadow`. |
 | `"=sin(time * 2) * 0.5 + 0.5"` | A formula, worked out every frame. In a list, each component can be a number or a formula: `["=cos(time)", "=sin(time)", 0]`. |
 | `"#ff8800"`, `"#ff8800cc"` | A colour as an image editor shows it, for a `float3` or `float4`. The shader gets linear values, the alpha unchanged. |
 | `"checker"` | A built-in texture: `white`, `black`, `checker` or `uv`. |
@@ -354,6 +357,7 @@ StructuredBuffer<float3> palette;    // [[1, 0.2, 0.1], [0.1, 1, 0.2]]
 | `"@mesh.vertices"` | The vertices of the pass's mesh. Each field of the element gets the mesh attribute it is named for (`position`, `normal`, `uv`, `tangent`, `color`), the way a vertex input does; a field that is left out is left out. |
 | `"@mesh.indices"` | The corners of its triangles as places in that list: one to a `uint`, or a triangle to a `uint3`. |
 | `"scene.mesh.vertices"` | The same of the mesh of the pass `scene`. |
+| `"@mesh.meshlets"`, `"@mesh.meshletVertices"`, `"@mesh.meshletTriangles"` | The mesh cut into meshlets: see [Mesh shaders](#mesh-shaders). |
 | `"world.vertices"`, `"world.indices"`, `"world.objects"` | The meshes the rays of `world` can hit: see [Ray queries](#ray-queries). |
 
 `gpuspy inspect` shows how many bytes an element takes and where its fields
@@ -439,6 +443,77 @@ void geometryMain(triangle Corner input[3], inout TriangleStream<GeometryOutput>
   gets the vertices as inputs, so what they hold can be watched there.
 - The device has to have geometry shaders. Metal has none, so MoltenVK on
   macOS cannot run these.
+
+## Mesh shaders
+
+A `[shader("mesh")]` entry point stands in for the vertex shader and
+everything else before the fragment shader. Nothing is handed to it: it reads
+what it wants from [buffers](#buffers) and writes vertices and triangles, up
+to a fixed number each time it runs. A `[shader("amplification")]` entry
+point, a task shader, can run before it and decide how many mesh shaders to
+start, or none. `examples/meshlets` draws a sphere that way and leaves out
+what is above a moving cut.
+
+![The meshlets example in the window: half a sphere in patches of different colours, with the watches of the mesh shader for the patch under the pointer](docs/window-meshlets.png)
+
+gpuspy cuts the pass's mesh into **meshlets**, patches of triangles small
+enough for one run of the mesh shader, and offers them as buffers:
+
+```slang
+struct Meshlet
+{
+    uint   firstVertex, vertexCount;     // where its vertices are in meshletVertices
+    uint   firstTriangle, triangleCount; // where its triangles are in meshletTriangles
+    float3 centre;                       // a sphere around it, as the mesh was made
+    float  radius;
+};
+
+StructuredBuffer<Vertex>  vertices;         // "@mesh.vertices"
+StructuredBuffer<Meshlet> meshlets;         // "@mesh.meshlets"
+StructuredBuffer<uint>    meshletVertices;  // "@mesh.meshletVertices": which vertex of the mesh each one is
+StructuredBuffer<uint>    meshletTriangles; // "@mesh.meshletTriangles": corners a, b, c as a | b << 8 | c << 16
+
+[shader("mesh")]
+[outputtopology("triangle")]
+[numthreads(1, 1, 1)]
+void meshMain(in payload Payload sent,   // or uint3 id : SV_DispatchThreadID, without a task shader
+              OutputVertices<VertexOutput, 64> outVertices,
+              OutputIndices<uint3, 124> outTriangles,
+              OutputPrimitives<TriangleOutput, 124> outPerTriangle)
+{
+    Meshlet meshlet = meshlets[sent.meshlet];
+    SetMeshOutputCounts(meshlet.vertexCount, meshlet.triangleCount);
+    WATCH_AS("triangles", meshlet.triangleCount);
+    ...
+}
+```
+
+- **How large a meshlet is** comes from the mesh shader: as many vertices and
+  triangles as its outputs hold (64 and 124 above), at most 256 vertices.
+  `"meshlets": { "vertices": 32, "triangles": 60 }` in the project file asks
+  for smaller ones. `"@meshletCount"` is how many there are.
+- **How often it runs.** With a task shader, a draw starts one thread of it
+  for each meshlet, in as many groups as that takes with its `[numthreads]`;
+  the last group can reach past the last meshlet, so compare with
+  `@meshletCount`. Without one, the mesh shader runs once for each meshlet
+  and `SV_DispatchThreadID` (or `SV_GroupID`, with more threads than one)
+  says which. `"groups": 40` in the project file starts that many groups
+  instead.
+- **Watches in the mesh shader are kept for each run of it.** Every triangle
+  a run made shows what the watches held when the run ended, so a value that
+  is the same for the whole meshlet is the thing to watch: its number, its
+  sizes, what the task shader sent. For a value of each vertex, give it to
+  the fragment shader and watch it there.
+- A watch in the task shader does not work yet, and gpuspy says so. What the
+  task shader decided can be sent along in the payload and watched in the
+  mesh shader; of a meshlet that was left out there is nothing to show.
+- An output for each triangle (`OutputPrimitives`) arrives in the fragment
+  shader as an input like any other: gpuspy tells Vulkan which ones those
+  are.
+- `"wireframe"` and `"cull"` work as with a vertex shader. A mesh shader
+  cannot be mixed with a vertex, hull, domain or geometry shader.
+- The device has to have mesh shaders (`VK_EXT_mesh_shader`). MoltenVK on
+  macOS has none.
 
 ## Ray queries
 

@@ -66,6 +66,10 @@ public:
     bool geometry = false;             // geometry shaders
     bool rayQuery = false;             // acceleration structures, and rays traced inside a shader
     bool positionFetch = false;        // a ray can ask for the corners of the triangle it hit
+    bool meshShader = false;           // mesh shaders in place of the vertex shader
+    bool taskShader = false;           // and task shaders in front of them
+    uint32_t maxMeshVertices = 0, maxMeshPrimitives = 0; // the most one run of a mesh shader hands on
+    uint32_t maxMeshGroups = 0;                           // the most groups one draw starts
     bool validationEnabled = false;
     uint32_t validationErrors = 0; // messages of severity "error" seen so far
 

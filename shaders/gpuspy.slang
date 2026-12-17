@@ -197,6 +197,22 @@ struct GpuspyPointStream<T>
 
 #endif // GPUSPY_GEOMETRY_STREAMS
 
+#ifdef GPUSPY_MESH_WATCHES
+
+// A mesh shader hands its watches on with its triangles: once it has run, the
+// host's entry point gives every primitive what was watched. For that it has
+// to know how many there are, which the shader says in SetMeshOutputCounts
+// (see the end of this file).
+static uint gpuspy_primitives;
+
+void gpuspySetMeshOutputCounts(uint vertices, uint primitives)
+{
+    gpuspy_primitives = primitives;
+    SetMeshOutputCounts(vertices, primitives);
+}
+
+#endif // GPUSPY_MESH_WATCHES
+
 #endif // GPUSPY_VERTEX_WATCHES
 
 void gpuspyStoreVertex(uint keyHash, uint meta, float4 value)
@@ -225,6 +241,8 @@ void gpuspyStore(uint keyHash, uint kind, uint components, float4 value)
     case domain:
         gpuspyStoreVertex(keyHash, meta, value);
     case geometry:
+        gpuspyStoreVertex(keyHash, meta, value);
+    case mesh:
         gpuspyStoreVertex(keyHash, meta, value);
     case fragment:
         gpuspyStoreLayer(gpuspyLayerOf(keyHash), meta, value);
@@ -269,4 +287,8 @@ void gpuspyTrigger(uint k, bool v) { gpuspyStore(k, kGpuspyTrigger, 1, float4(v 
 #define TriangleStream GpuspyTriangleStream
 #define LineStream     GpuspyLineStream
 #define PointStream    GpuspyPointStream
+#endif
+
+#ifdef GPUSPY_MESH_WATCHES
+#define SetMeshOutputCounts gpuspySetMeshOutputCounts
 #endif
