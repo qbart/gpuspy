@@ -197,6 +197,32 @@ std::filesystem::path scaleFile() {
     return base / "gpuspy" / "interface-scale";
 }
 
+// Whether pictures are drawn as large as the canvas, see Viewer::fill_. Kept
+// in a file next to the scale; without one they are.
+std::filesystem::path fillFile() {
+    const std::filesystem::path scale = scaleFile();
+    return scale.empty() ? scale : scale.parent_path() / "fill-canvas";
+}
+
+bool savedFill() {
+    const std::filesystem::path file = fillFile();
+    int fill = 1;
+    if (!file.empty()) {
+        std::ifstream in(file);
+        if (!(in >> fill)) fill = 1;
+    }
+    return fill != 0;
+}
+
+void saveFill(bool fill) {
+    const std::filesystem::path file = fillFile();
+    if (file.empty()) return;
+    std::error_code failed;
+    std::filesystem::create_directories(file.parent_path(), failed);
+    std::ofstream out(file);
+    out << (fill ? 1 : 0) << "\n";
+}
+
 // The saved scale, or 0 when there is none.
 float savedScale() {
     const std::filesystem::path file = scaleFile();
@@ -377,6 +403,7 @@ private:
     void buildTiles();
 
     void pollFiles(double now);
+    void followCanvas(double now);
     void reload(const std::vector<std::string>& changed);
     void renderFrame();
     void refreshPictures(double now);
@@ -464,6 +491,15 @@ private:
     // What is being looked at.
     std::string selectedKey_;
     std::map<std::string, RangeChoice> ranges_; // by tile key; absent means automatic
+    // Fill: the final picture, and every pass of its size, is drawn as large
+    // as the canvas rather than at the project's "size", which `gpuspy run`
+    // keeps using.
+    bool fill_ = savedFill();
+    bool fillApplied_ = false;                  // what the session was loaded with
+    uint32_t fillWidth_ = 0, fillHeight_ = 0;   // the size it was loaded with, 0 for the project's
+    uint32_t canvasWidth_ = 0, canvasHeight_ = 0; // of the canvas in pixels, as last drawn
+    double canvasSince_ = 0;                    // since when it has had that size
+    std::vector<bool> filled_;                  // per pass: drawn at the canvas size
     bool fit_ = true;
     float zoom_ = 1;      // window pixels per image pixel
     ImVec2 centre_{0, 0}; // image position shown in the middle of the canvas
@@ -770,6 +806,17 @@ void Viewer::pollFiles(double now) {
 }
 
 // Loads the project. When that fails the previous session stays on screen.
+// Loads the project again when Fill is on and the canvas has a new size, once
+// it has kept that size for a moment: a window being dragged larger passes
+// through many sizes.
+void Viewer::followCanvas(double now) {
+    const bool sized = fill_ && canvasWidth_ && canvasHeight_ &&
+                       (canvasWidth_ != fillWidth_ || canvasHeight_ != fillHeight_);
+    if (fill_ == fillApplied_ && !sized) return;
+    if (fill_ && now - canvasSince_ < 0.2) return;
+    reload({});
+}
+
 void Viewer::reload(const std::vector<std::string>& changed) {
     std::string names;
     for (auto& file : changed)
@@ -787,11 +834,26 @@ void Viewer::reload(const std::vector<std::string>& changed) {
         messages.push_back(text);
     };
 
+    // With Fill on, the passes that make the final picture are drawn at the
+    // size of the canvas: the last pass and every pass the file gives its size.
+    const bool fill = fill_ && canvasWidth_ && canvasHeight_;
+    const uint32_t fillWidth = fill ? canvasWidth_ : 0, fillHeight = fill ? canvasHeight_ : 0;
+    fillApplied_ = fill_;
+    fillWidth_ = fillWidth, fillHeight_ = fillHeight;
+    std::vector<bool> filled;
+    auto resize = [&](Project& project) {
+        const uint32_t width = project.passes.back().render.width, height = project.passes.back().render.height;
+        for (auto& pass : project.passes) {
+            filled.push_back(fill && pass.render.width == width && pass.render.height == height);
+            if (filled.back()) pass.render.width = fillWidth, pass.render.height = fillHeight;
+        }
+    };
+
     auto started = std::chrono::steady_clock::now();
     std::unique_ptr<Session> fresh;
     std::string error;
     try {
-        fresh = std::make_unique<Session>(host_, options_.project, 0, files, reporter, Readback::Summary);
+        fresh = std::make_unique<Session>(host_, options_.project, 0, files, reporter, Readback::Summary, resize);
     } catch (const CompileError& e) {
         error = std::string("shader error:\n") + e.what();
     } catch (const std::exception& e) {
@@ -848,6 +910,7 @@ void Viewer::reload(const std::vector<std::string>& changed) {
     timing_ = {};
     timingStarted_ = false;
     originals_ = std::move(originals);
+    filled_ = std::move(filled);
     messages_ = std::move(messages);
     buildTiles();
     if (session_->project.frames > 1) frame_ = std::min(frame_, session_->project.frames - 1);
@@ -1189,7 +1252,19 @@ void Viewer::canvas(Tile& tile, ImVec2 size) {
     const float width = (float)tile.picture.image.width, height = (float)tile.picture.image.height;
     const ImVec2 middle(origin.x + size.x / 2, origin.y + size.y / 2);
 
-    const float fitZoom = std::max(0.01f, std::min(size.x / width, size.y / height) * 0.96f);
+    // The size a picture needs to cover the canvas exactly, in the pixels of
+    // the screen. Remembered here, acted on by followCanvas().
+    const ImVec2 dots = io.DisplayFramebufferScale;
+    const uint32_t wantedWidth = (uint32_t)std::clamp(std::round(size.x * dots.x), 16.0f, 8192.0f);
+    const uint32_t wantedHeight = (uint32_t)std::clamp(std::round(size.y * dots.y), 16.0f, 8192.0f);
+    if (wantedWidth != canvasWidth_ || wantedHeight != canvasHeight_) {
+        canvasWidth_ = wantedWidth, canvasHeight_ = wantedHeight;
+        canvasSince_ = glfwGetTime();
+    }
+    // A picture drawn for the canvas covers it; any other is shown whole,
+    // with a little room around it.
+    const bool covers = tile.pass < filled_.size() && filled_[tile.pass];
+    const float fitZoom = std::max(0.01f, std::min(size.x / width, size.y / height) * (covers ? 1.0f : 0.96f));
     if (fit_) {
         zoom_ = fitZoom;
         centre_ = ImVec2(width / 2, height / 2);
@@ -1277,6 +1352,14 @@ void Viewer::centre() {
         ImGui::SetItemTooltip("F");
         ImGui::SameLine();
         if (ImGui::Button("1:1")) zoom_ = 1, fit_ = false;
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Fill", &fill_)) {
+            saveFill(fill_);
+            fit_ = true;
+        }
+        ImGui::SetItemTooltip("Draw the picture as large as this area instead of at the project's \"size\".\n"
+                              "Passes of another size than the last one keep theirs, and `gpuspy run`\n"
+                              "always uses the project's.");
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("%.0f%%", zoom_ * 100);
@@ -1840,6 +1923,7 @@ int Viewer::run() {
         else glfwWaitEventsTimeout(0.05);
         const double now = glfwGetTime();
         pollFiles(now);
+        followCanvas(now);
 
         if (session_) {
             if (playing_ && now >= nextFrameAt_) {

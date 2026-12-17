@@ -107,9 +107,12 @@ public:
     // `frames` overrides the project's frame count unless it is 0. `files`
     // receives every file the result depends on, as far as loading got, so
     // that a failed load can still be retried when one of them changes.
+    // `adjust`, when given, can change the project as it was read from its
+    // file before anything is made from it.
     // Throws CompileError, GpuError or std::runtime_error.
     Session(Host& host, const std::string& projectPath, uint32_t frames,
-            std::vector<std::string>& files, const Reporter& reporter, Readback readback = Readback::Full);
+            std::vector<std::string>& files, const Reporter& reporter, Readback readback = Readback::Full,
+            const std::function<void(Project&)>& adjust = {});
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 

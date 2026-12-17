@@ -31,7 +31,8 @@ std::string describeCompute(const ShaderProgram& program, uint32_t width, uint32
 }
 
 Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
-                 std::vector<std::string>& files, const Reporter& reporter, Readback readback) {
+                 std::vector<std::string>& files, const Reporter& reporter, Readback readback,
+                 const std::function<void(Project&)>& adjust) {
     auto say = [&](const char* format, ...) {
         char text[1024];
         va_list args;
@@ -43,6 +44,7 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
 
     files.push_back(projectPath);
     project = loadProject(projectPath);
+    if (adjust) adjust(project);
     if (frames) project.frames = frames;
     const bool passList = project.hasPassList;
     for (auto& pass : project.passes) {
