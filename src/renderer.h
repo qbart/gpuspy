@@ -17,6 +17,9 @@ struct TextureData {
     bool srgb = true;
 };
 
+// What sampling a texture outside 0..1 gives: the texture again, or its edge.
+enum class Wrap { Repeat, Clamp };
+
 enum class CullMode { None, Back, Front };
 enum class ColorFormat { Rgba8, Rgba8Srgb, Rgba32f };
 
@@ -69,11 +72,15 @@ public:
     // ("camera.viewProj"). Matrices are given row by row. Throws when the path
     // does not exist or the number of values does not match the type.
     void setUniform(const std::string& path, const std::vector<double>& values);
-    void setTexture(const std::string& name, const TextureData& texture);
+    // `wrap` is used where the shader samples the texture through a Sampler2D;
+    // a Texture2D is sampled with whichever SamplerState the shader picks.
+    void setTexture(const std::string& name, const TextureData& texture, Wrap wrap = Wrap::Repeat);
     // Binds an image owned by someone else, typically colorTarget() or
     // depthTarget() of a renderer that runs earlier in the frame. That
     // renderer has to outlive this one's use of it.
-    void setTexture(const std::string& name, const Image& image);
+    void setTexture(const std::string& name, const Image& image, Wrap wrap = Wrap::Repeat);
+    // Chooses how a SamplerState wraps. Every sampler filters linearly.
+    void setSampler(const std::string& name, Wrap wrap);
 
     // What draw() draws into. After draw() both can be sampled.
     const Image& colorTarget() const { return color_; }
@@ -117,7 +124,8 @@ private:
 
     VkPipeline createPipeline(VkShaderModule fragment, VkCompareOp depthCompare, bool depthWrite,
                               bool colorWrite);
-    void writeTextureDescriptor(const ShaderParam& param, VkImageView view);
+    void writeTextureDescriptor(const ShaderParam& param, VkImageView view, Wrap wrap);
+    void writeSamplerDescriptor(const ShaderParam& param, Wrap wrap);
     void destroyAll();
 
     Gpu& gpu_;
@@ -141,7 +149,8 @@ private:
     VkPipeline pipeline_ = VK_NULL_HANDLE;        // the only pipeline, or the watch pass
     VkPipeline depthPipeline_ = VK_NULL_HANDLE;   // depth pre-pass when watching
     bool twoPass_ = false;
-    VkSampler sampler_ = VK_NULL_HANDLE;
+    VkSampler sampler_ = VK_NULL_HANDLE;      // repeats
+    VkSampler clampSampler_ = VK_NULL_HANDLE;
     Image whiteTexture_;
     std::map<std::string, Image> textures_;
 

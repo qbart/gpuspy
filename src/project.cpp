@@ -5,7 +5,9 @@
 #include <json.hpp>
 #include <stb_image.h>
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -78,12 +80,35 @@ private:
     std::set<std::string> seen_;
 };
 
-void flatten(const json& v, std::vector<double>& out, const std::string& where) {
-    if (v.is_number()) out.push_back(v.get<double>());
-    else if (v.is_boolean()) out.push_back(v.get<bool>() ? 1 : 0);
+// "=sin(time)" -> the formula after the '='. Throws with `where` in front.
+Formula readFormula(const std::string& text, const std::string& where) {
+    try {
+        return Formula(text.substr(1));
+    } catch (const std::exception& e) {
+        throw std::runtime_error(where + ": " + e.what());
+    }
+}
+
+// Collects the components of a value, which may be nested lists (the rows of
+// a matrix). `formulas` gets an entry per component, empty for plain numbers.
+void flatten(const json& v, std::vector<double>& out, std::vector<Formula>& formulas, const std::string& where) {
+    if (v.is_number()) out.push_back(v.get<double>()), formulas.emplace_back();
+    else if (v.is_boolean()) out.push_back(v.get<bool>() ? 1 : 0), formulas.emplace_back();
+    else if (v.is_string() && v.get_ref<const std::string&>().rfind('=', 0) == 0)
+        out.push_back(0), formulas.push_back(readFormula(v.get<std::string>(), where));
     else if (v.is_array())
-        for (auto& e : v) flatten(e, out, where);
-    else throw std::runtime_error(where + " must be a number, a list of numbers, or a string");
+        for (auto& e : v) flatten(e, out, formulas, where);
+    else
+        throw std::runtime_error(where + " must be a number, a formula (\"=sin(time)\"), a list of those, "
+                                         "or a string");
+}
+
+HexColour readColour(const json& v, const std::string& where) {
+    HexColour colour;
+    if (!v.is_string() || !parseHexColour(v.get<std::string>(), colour))
+        throw std::runtime_error(where + " must be a colour written as \"#rgb\", \"#rrggbb\" or "
+                                         "\"#rrggbbaa\"" + (v.is_string() ? ", not \"" + v.get<std::string>() + "\"" : ""));
+    return colour;
 }
 
 void append(std::vector<double>& out, const Mat4& m) {
@@ -176,19 +201,45 @@ void readPass(Object& o, Pass& p, const std::string& directory, const std::strin
             b.path = it.key();
             std::string at = where + ": inputs: \"" + b.path + "\"";
             const json& v = it.value();
-            if (v.is_string()) {
-                b.text = v.get<std::string>();
+            // A string says what it is by how it starts: "=" a formula,
+            // "#" a colour, "@" a built-in value; anything else is a name.
+            auto name = [&](const json& value, const std::string& where) {
+                const std::string text = value.get<std::string>();
+                if (text.rfind('#', 0) == 0) b.colour = readColour(value, where), b.isColour = true;
+                else b.text = text;
+            };
+            if (v.is_string() && v.get_ref<const std::string&>().rfind('=', 0) != 0) {
+                name(v, at);
             } else if (v.is_object()) {
                 Object t(v, at);
-                t.text("texture", b.text);
-                if (b.text.empty()) throw std::runtime_error(at + ": \"texture\" is required");
+                const json* texture = t.get("texture");
+                const json* gradient = t.get("gradient");
+                if (!texture == !gradient)
+                    throw std::runtime_error(at + ": give either \"texture\" or \"gradient\"");
+                if (texture) {
+                    if (!texture->is_string() || texture->get<std::string>().empty())
+                        t.fail("texture", "must be a texture name, an image file or a colour");
+                    name(*texture, at + ": \"texture\"");
+                } else {
+                    if (!gradient->is_array() || gradient->size() < 2)
+                        t.fail("gradient", "must be a list of two or more colours");
+                    for (auto& stop : *gradient) b.gradient.push_back(readColour(stop, at + ": each colour of \"gradient\""));
+                    b.wrap = Wrap::Clamp;
+                }
                 if (auto* srgb = t.get("srgb")) {
                     if (!srgb->is_boolean()) t.fail("srgb", "must be true or false");
                     b.srgb = srgb->get<bool>();
                 }
+                std::string wrap;
+                t.text("wrap", wrap);
+                if (wrap == "repeat" || wrap == "clamp") b.wrap = wrap == "clamp" ? Wrap::Clamp : Wrap::Repeat, b.wrapGiven = true;
+                else if (t.get("wrap")) t.fail("wrap", "must be repeat or clamp");
                 t.finish();
             } else {
-                flatten(v, b.numbers, at);
+                flatten(v, b.numbers, b.formulas, at);
+                bool any = false;
+                for (auto& formula : b.formulas) any = any || !formula.empty();
+                if (!any) b.formulas.clear();
             }
             p.inputs.push_back(std::move(b));
         }
@@ -313,14 +364,89 @@ MeshData loadPassMesh(const Pass& pass) {
     return mesh;
 }
 
-std::string textureFile(const Project& project, const std::string& spec) {
-    if (spec == "white" || spec == "black" || spec == "checker" || spec == "uv") return {};
+double srgbToLinear(double v) {
+    return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+}
+
+double linearToSrgb(double v) {
+    return v <= 0.0031308 ? v * 12.92 : 1.055 * std::pow(v, 1 / 2.4) - 0.055;
+}
+
+bool parseHexColour(const std::string& text, HexColour& out) {
+    const size_t digits = text.size() - 1;
+    if (text.empty() || text[0] != '#' || (digits != 3 && digits != 4 && digits != 6 && digits != 8)) return false;
+    int nibbles[8];
+    for (size_t i = 0; i < digits; i++) {
+        const char c = text[i + 1];
+        if (c >= '0' && c <= '9') nibbles[i] = c - '0';
+        else if (c >= 'a' && c <= 'f') nibbles[i] = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') nibbles[i] = c - 'A' + 10;
+        else return false;
+    }
+    out = {};
+    const bool brief = digits <= 4; // one digit per channel, each standing for two
+    const size_t channels = brief ? digits : digits / 2;
+    for (size_t c = 0; c < channels; c++)
+        out.rgba[c] = (uint8_t)(brief ? nibbles[c] * 17 : nibbles[c * 2] * 16 + nibbles[c * 2 + 1]);
+    out.hasAlpha = channels == 4;
+    return true;
+}
+
+std::string HexColour::text() const {
+    char out[16];
+    if (hasAlpha) snprintf(out, sizeof out, "#%02x%02x%02x%02x", rgba[0], rgba[1], rgba[2], rgba[3]);
+    else snprintf(out, sizeof out, "#%02x%02x%02x", rgba[0], rgba[1], rgba[2]);
+    return out;
+}
+
+std::vector<double> HexColour::linear() const {
+    return {srgbToLinear(rgba[0] / 255.0), srgbToLinear(rgba[1] / 255.0), srgbToLinear(rgba[2] / 255.0),
+            rgba[3] / 255.0};
+}
+
+std::string InputBinding::describe() const {
+    if (isColour) return colour.text();
+    if (!gradient.empty()) {
+        std::string out = "gradient";
+        for (auto& stop : gradient) out += " " + stop.text();
+        return out;
+    }
+    return text;
+}
+
+std::string textureFile(const Project& project, const InputBinding& input) {
+    const std::string& spec = input.text;
+    if (spec.empty() || spec == "white" || spec == "black" || spec == "checker" || spec == "uv") return {};
     return (std::filesystem::path(project.directory) / spec).string();
 }
 
-TextureData loadTexture(const Project& project, const std::string& spec, bool srgb) {
+TextureData loadTexture(const Project& project, const InputBinding& input) {
+    const std::string& spec = input.text;
     TextureData t;
-    t.srgb = srgb;
+    t.srgb = input.srgb;
+    if (input.isColour) {
+        t.width = t.height = 1;
+        t.rgba.assign(input.colour.rgba, input.colour.rgba + 4);
+        return t;
+    }
+    if (!input.gradient.empty()) {
+        // One row, the first colour in the leftmost pixel and the last in the
+        // rightmost, the others spread evenly between them.
+        const uint32_t width = 256;
+        const size_t spans = input.gradient.size() - 1;
+        t.width = width, t.height = 1;
+        t.rgba.resize((size_t)width * 4);
+        for (uint32_t x = 0; x < width; x++) {
+            const double at = (double)x / (width - 1) * (double)spans;
+            const size_t left = std::min((size_t)at, spans - 1);
+            const double mix = at - (double)left;
+            const HexColour& a = input.gradient[left];
+            const HexColour& b = input.gradient[left + 1];
+            for (int c = 0; c < 4; c++)
+                t.rgba[(size_t)x * 4 + c] = (uint8_t)std::lround(a.rgba[c] + (b.rgba[c] - a.rgba[c]) * mix);
+        }
+        return t;
+    }
     auto fill = [&](uint32_t size, auto&& pixel) {
         t.width = t.height = size;
         t.rgba.resize((size_t)size * size * 4);
@@ -342,12 +468,13 @@ TextureData loadTexture(const Project& project, const std::string& spec, bool sr
     } else if (spec == "uv") {
         fill(256, [&](uint32_t x, uint32_t y, uint8_t* px) { set(px, (int)x, (int)y, 0); });
     } else {
-        std::string file = textureFile(project, spec);
+        std::string file = textureFile(project, input);
         int w = 0, h = 0, channels = 0;
         stbi_uc* data = stbi_load(file.c_str(), &w, &h, &channels, 4);
         if (!data)
             throw std::runtime_error("cannot load texture '" + file + "' (" + stbi_failure_reason() +
-                                     "); built-in textures are white, black, checker and uv");
+                                     "); built-in textures are white, black, checker and uv, and a "
+                                     "texture can also be a colour (\"#rrggbb\") or a gradient");
         t.width = (uint32_t)w;
         t.height = (uint32_t)h;
         t.rgba.assign(data, data + (size_t)w * h * 4);

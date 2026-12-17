@@ -39,7 +39,9 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
             bool depth;
             if (input.text.empty() || input.text[0] == '@') continue;
             if (parsePassOutput(input.text, from, depth)) continue;
-            std::string image = textureFile(project, input.text);
+            // A name that is no texture after all is reported further down; a
+            // file of that name is unlikely to exist, and watching for it is harmless.
+            std::string image = textureFile(project, input);
             if (!image.empty()) files.push_back(image);
         }
     }
@@ -86,15 +88,22 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                 const ShaderParam* param = program.findParam(input.path);
                 bool isTexture = param && (param->kind == ParamKind::Texture ||
                                            param->kind == ParamKind::CombinedTexture);
-                bool isField = false;
+                const UniformField* field = nullptr;
                 for (auto& p : program.params)
-                    for (auto& f : p.fields) isField = isField || f.path == input.path;
+                    for (auto& f : p.fields)
+                        if (f.path == input.path) field = &f;
+                const bool isField = field != nullptr;
+                const std::string quoted = "input \"" + input.path + "\"";
 
                 if (isTexture) {
-                    if (input.text.empty())
-                        throw std::runtime_error("input \"" + input.path + "\" is a texture; give it a "
-                                                 "texture name (white, black, checker, uv), an image file"
-                                                 " or the output of an earlier pass (<pass>.color)");
+                    if (!input.isTexture())
+                        throw std::runtime_error(quoted + " is a texture; give it a texture name (white, black, "
+                                                 "checker, uv), an image file, a colour (\"#rrggbb\"), a "
+                                                 "gradient or the output of an earlier pass (<pass>.color)");
+                    if (input.wrapGiven && param->kind == ParamKind::Texture)
+                        throw std::runtime_error(quoted + " is a Texture2D, which wraps the way the SamplerState "
+                                                 "it is sampled with does; give that sampler \"repeat\" or "
+                                                 "\"clamp\" instead of \"wrap\" here");
                     std::string from;
                     bool depth = false;
                     if (parsePassOutput(input.text, from, depth) && project.findPass(from)) {
@@ -104,20 +113,41 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                                                      "\" is not rendered yet at this point; a pass can "
                                                      "only read passes listed above it");
                         const Renderer& earlier = *passes[source].renderer;
-                        renderer.setTexture(input.path, depth ? earlier.depthTarget() : earlier.colorTarget());
+                        renderer.setTexture(input.path, depth ? earlier.depthTarget() : earlier.colorTarget(),
+                                            input.wrap);
                     } else if (!from.empty()) {
                         throw std::runtime_error("input \"" + input.path + "\": \"" + input.text +
                                                  "\" names the pass \"" + from + "\", which does not exist");
                     } else {
-                        renderer.setTexture(input.path, loadTexture(project, input.text, input.srgb));
+                        renderer.setTexture(input.path, loadTexture(project, input), input.wrap);
                     }
+                    state.textureNames[input.path] = input.describe();
+                } else if (param && param->kind == ParamKind::Sampler) {
+                    if (input.text != "repeat" && input.text != "clamp")
+                        throw std::runtime_error(quoted + " is a SamplerState; give it \"repeat\" or \"clamp\"");
+                    renderer.setSampler(input.path, input.text == "clamp" ? Wrap::Clamp : Wrap::Repeat);
                     state.textureNames[input.path] = input.text;
                 } else if (isField) {
-                    UniformSource source{input.path, {}, &pass, input.numbers};
+                    UniformSource source{input.path, {}, &pass, input.numbers, input.formulas, input.isColour};
+                    if (!input.gradient.empty())
+                        throw std::runtime_error(quoted + " is a " + field->typeName() +
+                                                 "; a gradient can only be given to a texture");
+                    if (input.isColour) {
+                        // Red, green and blue, with the alpha for a float4.
+                        const bool vector = field->scalar == ScalarKind::Float && field->rows == 1 && field->count == 1;
+                        if (!vector || (field->cols != 3 && field->cols != 4))
+                            throw std::runtime_error(quoted + " is a " + field->typeName() + "; a colour (\"" +
+                                                     input.colour.text() + "\") needs a float3 or a float4");
+                        if (field->cols == 3 && input.colour.hasAlpha)
+                            throw std::runtime_error(quoted + " is a float3 and has no place for the alpha of \"" +
+                                                     input.colour.text() + "\"");
+                        source.numbers = input.colour.linear();
+                        source.numbers.resize(field->cols);
+                    }
                     if (!input.text.empty()) {
                         if (input.text[0] != '@')
-                            throw std::runtime_error("input \"" + input.path + "\": \"" + input.text +
-                                                     "\" is not a value; built-in values start with @");
+                            throw std::runtime_error(quoted + ": \"" + input.text + "\" is not a value; built-in "
+                                                     "values start with @, formulas with = and colours with #");
                         // "@viewProj" is this pass's own, "@shadow.viewProj" that of the pass "shadow".
                         source.builtin = input.text.substr(1);
                         size_t dot = source.builtin.find('.');
@@ -162,6 +192,17 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
 void Session::setReadback(Readback readback) {
     readback_ = readback;
     if (readback_ == Readback::Summary) inspector_ = &host_->inspect();
+}
+
+std::vector<double> UniformSource::values(const FrameTime& time, const Pass& pass) const {
+    if (!builtin.empty()) return builtinValue(*from, time, builtin);
+    std::vector<double> out = numbers;
+    if (formulas.empty()) return out;
+    const FormulaVariables variables{time.time, time.deltaTime, (double)time.frame, (double)pass.render.width,
+                                     (double)pass.render.height};
+    for (size_t i = 0; i < out.size() && i < formulas.size(); i++)
+        if (!formulas[i].empty()) out[i] = formulas[i].evaluate(variables);
+    return out;
 }
 
 double RenderTiming::gpuTotal() const {
@@ -235,9 +276,7 @@ std::string Session::render(uint32_t frame, const std::function<void(VkCommandBu
         state.info.shader = state.pass->shader;
         state.info.textures = state.textureNames;
         for (auto& source : state.sources) {
-            std::vector<double> values = source.builtin.empty()
-                                             ? source.numbers
-                                             : builtinValue(*source.from, time, source.builtin);
+            std::vector<double> values = source.values(time, *state.pass);
             state.renderer->setUniform(source.path, values);
             state.info.uniforms[source.path] = values;
         }

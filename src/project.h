@@ -2,6 +2,7 @@
 // its shader, the mesh it draws, a camera, and where every shader input gets
 // its value from.
 #pragma once
+#include "formula.h"
 #include "renderer.h"
 
 #include <string>
@@ -9,12 +10,47 @@
 
 namespace gpuspy {
 
+// A colour written as "#rgb", "#rrggbb" or "#rrggbbaa", the way an image
+// editor shows it: sRGB, 8 bits per channel.
+struct HexColour {
+    uint8_t rgba[4] = {0, 0, 0, 255};
+    bool hasAlpha = false; // the text gave an alpha
+
+    std::string text() const; // "#rrggbb", or "#rrggbbaa" when it has an alpha
+    // What a shader computes with: linear red, green and blue, then alpha.
+    std::vector<double> linear() const;
+};
+
+// False when `text` is not a colour written that way.
+bool parseHexColour(const std::string& text, HexColour& out);
+
+// The sRGB transfer curve, both ways, for values from 0 to 1.
+double srgbToLinear(double v);
+double linearToSrgb(double v);
+
+// What a project file gives one shader input. One of:
+//   numbers   a constant, some of its components possibly formulas
+//   colour    "#rrggbb": a value, or a texture of that one colour
+//   gradient  a texture that runs through the colours from left to right
+//   text      everything else, see below
 struct InputBinding {
     std::string path;            // shader input, e.g. "camera.viewProj" or "albedoMap"
     std::string text;            // "@viewProj" (built-in value), a texture name or file,
-                                 // or "<pass>.color" / "<pass>.depth" (output of an earlier pass)
-    std::vector<double> numbers; // constant value, when `text` is empty
-    bool srgb = true;            // image files only
+                                 // "<pass>.color" / "<pass>.depth" (output of an earlier pass),
+                                 // or "repeat" / "clamp" for a SamplerState
+    std::vector<double> numbers;
+    std::vector<Formula> formulas; // as long as `numbers` if any component is a formula;
+                                   // components without one are empty here
+    bool isColour = false;
+    HexColour colour;
+    std::vector<HexColour> gradient;
+    bool srgb = true;              // textures: the image holds sRGB colours
+    Wrap wrap = Wrap::Repeat;      // textures: what sampling outside 0..1 gives
+    bool wrapGiven = false;        // the project file says so itself
+
+    bool isTexture() const { return !text.empty() || isColour || !gradient.empty(); }
+    // The value as the project file writes it, for messages and the window.
+    std::string describe() const;
 };
 
 struct Camera {
@@ -81,11 +117,13 @@ MeshData loadPassMesh(const Pass& pass);
 // Returns false for anything else.
 bool parsePassOutput(const std::string& text, std::string& pass, bool& depth);
 
-// The image file a texture input reads, or "" for a built-in texture.
-std::string textureFile(const Project& project, const std::string& spec);
+// The image file a texture input reads, or "" when it reads none (a built-in
+// texture, a colour, a gradient).
+std::string textureFile(const Project& project, const InputBinding& input);
 
-// `spec` is a built-in texture (white, black, checker, uv) or an image file,
-// relative to the project directory.
-TextureData loadTexture(const Project& project, const std::string& spec, bool srgb);
+// The pixels of a texture input that is not the output of another pass: a
+// built-in texture (white, black, checker, uv), an image file relative to the
+// project directory, one colour, or a gradient.
+TextureData loadTexture(const Project& project, const InputBinding& input);
 
 } // namespace gpuspy

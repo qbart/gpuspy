@@ -39,6 +39,7 @@ add_library(gpuspy_core STATIC
     src/renderer.cpp
     src/mesh.cpp
     src/mesh_file.cpp
+    src/formula.cpp
     src/project.cpp
     src/capture.cpp
     src/filewatch.cpp

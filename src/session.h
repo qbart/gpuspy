@@ -72,9 +72,17 @@ struct Reporter {
 // Where a uniform gets its value each frame.
 struct UniformSource {
     std::string path;
-    std::string builtin;        // empty for constants
+    std::string builtin;        // "viewProj" and the like; empty for numbers
     const Pass* from = nullptr; // whose camera, model and size the built-in is computed from
     std::vector<double> numbers;
+    std::vector<Formula> formulas; // empty, or one per number: those that are not empty
+                                   // replace their number every frame
+    bool colour = false;           // written as "#rrggbb"; the numbers are its linear values
+
+    // The same every frame, so the window can let the user change it.
+    bool constant() const { return builtin.empty() && formulas.empty(); }
+    // What goes to the shader for one frame.
+    std::vector<double> values(const FrameTime& time, const Pass& pass) const;
 };
 
 struct SessionPass {

@@ -248,7 +248,7 @@ std::vector<PassOriginal> originalsOf(const Session& session) {
         out[i].camera = session.project.passes[i].camera;
         out[i].model = session.project.passes[i].model;
         for (auto& source : session.passes[i].sources)
-            if (source.builtin.empty()) out[i].constants[source.path] = source.numbers;
+            if (source.constant()) out[i].constants[source.path] = source.numbers;
     }
     return out;
 }
@@ -270,6 +270,17 @@ std::string jsonNumbers(const std::vector<double>& values) {
     std::string out = "[";
     for (size_t i = 0; i < values.size(); i++) out += (i ? ", " : "") + jsonNumber(values[i]);
     return out + "]";
+}
+
+// The colour a "#rrggbb" input holds now: its linear numbers back as sRGB bytes.
+HexColour hexOf(const std::vector<double>& linear) {
+    HexColour out;
+    out.hasAlpha = linear.size() == 4;
+    for (size_t c = 0; c < linear.size() && c < 4; c++) {
+        const double v = std::clamp(c < 3 ? linearToSrgb(linear[c]) : linear[c], 0.0, 1.0);
+        out.rgba[c] = (uint8_t)std::lround(v * 255);
+    }
+    return out;
 }
 
 // Inputs that read as a colour get a colour picker next to their numbers.
@@ -818,11 +829,11 @@ void Viewer::reload(const std::vector<std::string>& changed) {
         if (same(originals_[j].model, originals[i].model) && !same(before->model, pass.model))
             pass.model = before->model, kept = true;
         for (auto& source : fresh->passes[i].sources) {
-            if (!source.builtin.empty()) continue;
+            if (!source.constant()) continue;
             auto was = originals_[j].constants.find(source.path);
             if (was == originals_[j].constants.end() || was->second != source.numbers) continue;
             for (auto& old : session_->passes[j].sources)
-                if (old.builtin.empty() && old.path == source.path && old.numbers != source.numbers &&
+                if (old.constant() && old.path == source.path && old.numbers != source.numbers &&
                     old.numbers.size() == source.numbers.size())
                     source.numbers = old.numbers, kept = true;
         }
@@ -1389,7 +1400,7 @@ void Viewer::copyEdits() {
             auto was = originals_[i].constants.find(source.path);
             if (was == originals_[i].constants.end() || was->second == source.numbers) continue;
             inputs += std::string(inputs.empty() ? "" : ",\n") + "  \"" + source.path + "\": " +
-                      jsonNumbers(source.numbers);
+                      (source.colour ? "\"" + hexOf(source.numbers).text() + "\"" : jsonNumbers(source.numbers));
         }
         if (!inputs.empty()) part += "\"inputs\": {\n" + inputs + "\n},\n";
         if (part.empty()) continue;
@@ -1491,7 +1502,7 @@ void Viewer::inputsPanel(size_t passIndex) {
         for (auto& param : state.renderer->program().params)
             for (auto& f : param.fields)
                 if (f.path == source.path) field = &f;
-        const bool constant = source.builtin.empty();
+        const bool constant = source.constant();
         const size_t n = source.numbers.size();
         const bool editable = constant && field && field->rows == 1 && field->count == 1 && n >= 1 && n <= 4;
         ImGui::PushID(source.path.c_str());
@@ -1504,7 +1515,24 @@ void Viewer::inputsPanel(size_t passIndex) {
             if (edited && ImGui::IsItemClicked(ImGuiMouseButton_Right)) source.numbers = was->second, changed = true;
             if (edited) ImGui::SetItemTooltip("Edited here. Right-click to go back to the project file's value.");
             ImGui::Indent();
-            if (field->scalar == ScalarKind::Bool) {
+            if (source.colour) {
+                // Written as "#rrggbb" in the file and edited the same way: the
+                // picker works in the colours of the screen, 8 bits a channel,
+                // and the shader gets the linear values.
+                const HexColour now = hexOf(source.numbers);
+                float v[4] = {now.rgba[0] / 255.0f, now.rgba[1] / 255.0f, now.rgba[2] / 255.0f, now.rgba[3] / 255.0f};
+                const ImGuiColorEditFlags flags = ImGuiColorEditFlags_DisplayHex | ImGuiColorEditFlags_Uint8 |
+                                                  ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_AlphaBar;
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                if (n == 4 ? ImGui::ColorEdit4("##hex", v, flags) : ImGui::ColorEdit3("##hex", v, flags)) {
+                    HexColour edited;
+                    for (size_t k = 0; k < n; k++) edited.rgba[k] = (uint8_t)std::lround(std::clamp(v[k], 0.0f, 1.0f) * 255);
+                    std::vector<double> linear = edited.linear();
+                    linear.resize(n);
+                    source.numbers = linear;
+                    changed = true;
+                }
+            } else if (field->scalar == ScalarKind::Bool) {
                 for (size_t k = 0; k < n; k++) {
                     bool on = source.numbers[k] != 0;
                     ImGui::PushID((int)k);
@@ -1547,11 +1575,15 @@ void Viewer::inputsPanel(size_t passIndex) {
         } else {
             // Computed values and matrices are shown as they went to the shader.
             ImGui::TextUnformatted(source.path.c_str());
-            if (!constant) {
+            if (!source.builtin.empty()) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("@%s%s", source.from != state.pass ? (source.from->name + ".").c_str() : "",
                                     source.builtin.c_str());
             }
+            ImGui::Indent();
+            for (auto& formula : source.formulas)
+                if (!formula.empty()) ImGui::TextDisabled("= %s", formula.text().c_str());
+            ImGui::Unindent();
             auto sent = state.info.uniforms.find(source.path);
             if (sent != state.info.uniforms.end()) {
                 const std::vector<double>& values = sent->second;

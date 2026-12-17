@@ -1,0 +1,31 @@
+// What a project file can give a shader input, besides plain numbers.
+//   gpuspy view examples/inputs/inputs.json    the light circles, the rim pulses
+{
+  "shader": "inputs.slang",
+  "size": [512, 512],
+  "mesh": "sphere",
+  "clearColor": [0.02, 0.02, 0.03, 1],
+  "frames": 120,
+
+  "camera": { "distance": 3.2, "yaw": 0, "pitch": 15, "fov": 45 },
+
+  "inputs": {
+    // "@name": a value gpuspy computes every frame.
+    "camera.viewProj": "@viewProj",
+    "camera.model": "@model",
+
+    // "=...": a formula, worked out every frame. It can use time, deltaTime,
+    // frame, width, height and pi, and the functions of a shader.
+    "look.pulse": "=sin(time * 4) * 0.5 + 0.5",
+    // A list can mix formulas and numbers, one per component.
+    "look.lightAngle": ["=time * pi", 0.6],
+
+    // "#rrggbb": a colour as an image editor shows it. The shader gets linear
+    // values; "#rrggbbaa" also gives the alpha of a float4.
+    "look.tint": "#ffd9b0",
+    "look.rim": "#40a0ffcc",
+
+    // A texture that runs through these colours from left to right.
+    "rampMap": { "gradient": ["#1b1035", "#7a2c5e", "#ff8a3c", "#fff4c9"] }
+  }
+}

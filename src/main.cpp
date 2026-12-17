@@ -176,6 +176,8 @@ const char* kStarterProject = R"json(// @NAME@.json: starter project made by `gp
   "model": { "spinY": 45 },
 
   // Shader input -> value. "@name" is a value gpuspy computes every frame.
+  // Also possible: a formula ("=sin(time * 2)"), a colour ("#ff8800"), an
+  // image file, or a gradient ({ "gradient": ["#000000", "#ffffff"] }).
   "inputs": {
     "camera.viewProj": "@viewProj",
     "camera.position": "@cameraPosition",
@@ -288,6 +290,9 @@ int inspect(const std::string& path) {
     printf("\nbuilt-in values:");
     for (auto& n : builtinNames()) printf(" @%s", n.c_str());
     printf("\nbuilt-in textures: white black checker uv\n");
+    printf("also:   a formula for a value (\"=sin(time * 2)\"), a colour for a value or a texture\n"
+           "        (\"#ff8800\"), a gradient for a texture ({ \"gradient\": [\"#000000\", \"#ffffff\"] }),\n"
+           "        \"repeat\" or \"clamp\" for a SamplerState\n");
     if (passList)
         printf("from other passes: <pass>.color and <pass>.depth as textures (passes listed above "
                "only), @<pass>.viewProj and the like as values\n");

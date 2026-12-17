@@ -1,6 +1,7 @@
 #include "renderer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace gpuspy {
@@ -242,6 +243,9 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         samplerInfo.addressModeU = samplerInfo.addressModeV = samplerInfo.addressModeW =
             VK_SAMPLER_ADDRESS_MODE_REPEAT;
         check(vkCreateSampler(gpu_.device, &samplerInfo, nullptr, &sampler_), "creating the sampler");
+        samplerInfo.addressModeU = samplerInfo.addressModeV = samplerInfo.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        check(vkCreateSampler(gpu_.device, &samplerInfo, nullptr, &clampSampler_), "creating the sampler");
         whiteTexture_ = uploadTexture(gpu_, {1, 1, {255, 255, 255, 255}, false});
 
         // Every binding gets something valid up front: zeroed uniform buffers
@@ -262,16 +266,9 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
             } else if (p.kind == ParamKind::PushConstants) {
                 buffers_.push_back({&p, {}, std::vector<uint8_t>((p.size + 3) & ~3u, 0)});
             } else if (p.kind == ParamKind::Sampler) {
-                VkDescriptorImageInfo imageInfo{sampler_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-                VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                write.dstSet = sets_[p.set];
-                write.dstBinding = p.binding;
-                write.descriptorCount = 1;
-                write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-                write.pImageInfo = &imageInfo;
-                vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
+                writeSamplerDescriptor(p, Wrap::Repeat);
             } else {
-                writeTextureDescriptor(p, whiteTexture_.view);
+                writeTextureDescriptor(p, whiteTexture_.view, Wrap::Repeat);
             }
         }
         if (watching) {
@@ -366,6 +363,7 @@ void Renderer::destroyAll() {
     if (descriptorPool_) vkDestroyDescriptorPool(device, descriptorPool_, nullptr);
     for (auto layout : setLayouts_) vkDestroyDescriptorSetLayout(device, layout, nullptr);
     if (sampler_) vkDestroySampler(device, sampler_, nullptr);
+    if (clampSampler_) vkDestroySampler(device, clampSampler_, nullptr);
     for (auto& [name, image] : textures_) gpu_.destroy(image);
     gpu_.destroy(whiteTexture_);
     for (auto& bp : buffers_) gpu_.destroy(bp.buffer);
@@ -378,7 +376,7 @@ void Renderer::destroyAll() {
     vertexModule_ = fragmentModule_ = fragmentEarlyModule_ = VK_NULL_HANDLE;
     pipelineLayout_ = VK_NULL_HANDLE;
     descriptorPool_ = VK_NULL_HANDLE;
-    sampler_ = VK_NULL_HANDLE;
+    sampler_ = clampSampler_ = VK_NULL_HANDLE;
     setLayouts_.clear();
     textures_.clear();
     buffers_.clear();
@@ -461,9 +459,29 @@ VkPipeline Renderer::createPipeline(VkShaderModule fragment, VkCompareOp depthCo
     return pipeline;
 }
 
-void Renderer::writeTextureDescriptor(const ShaderParam& param, VkImageView view) {
+void Renderer::writeSamplerDescriptor(const ShaderParam& param, Wrap wrap) {
+    VkDescriptorImageInfo imageInfo{wrap == Wrap::Clamp ? clampSampler_ : sampler_, VK_NULL_HANDLE,
+                                    VK_IMAGE_LAYOUT_UNDEFINED};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = sets_[param.set];
+    write.dstBinding = param.binding;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    write.pImageInfo = &imageInfo;
+    vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
+}
+
+void Renderer::setSampler(const std::string& name, Wrap wrap) {
+    const ShaderParam* param = program_.findParam(name);
+    if (!param || param->kind != ParamKind::Sampler)
+        throw GpuError("the shader has no SamplerState named '" + name + "'");
+    writeSamplerDescriptor(*param, wrap);
+}
+
+void Renderer::writeTextureDescriptor(const ShaderParam& param, VkImageView view, Wrap wrap) {
     bool combined = param.kind == ParamKind::CombinedTexture;
-    VkDescriptorImageInfo imageInfo{combined ? sampler_ : VK_NULL_HANDLE, view,
+    VkSampler sampler = wrap == Wrap::Clamp ? clampSampler_ : sampler_;
+    VkDescriptorImageInfo imageInfo{combined ? sampler : VK_NULL_HANDLE, view,
                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = sets_[param.set];
@@ -500,12 +518,20 @@ void Renderer::setUniform(const std::string& path, const std::vector<double>& va
                         if (f.scalar == ScalarKind::Float) {
                             float x = (float)v;
                             memcpy(base + at, &x, 4);
-                        } else if (f.scalar == ScalarKind::Int) {
-                            int32_t x = (int32_t)v;
+                        } else if (f.scalar == ScalarKind::Bool) {
+                            uint32_t x = v != 0;
                             memcpy(base + at, &x, 4);
                         } else {
-                            uint32_t x = f.scalar == ScalarKind::Bool ? (v != 0) : (uint32_t)v;
-                            memcpy(base + at, &x, 4);
+                            // A formula can give anything; keep the conversion defined.
+                            if (std::isnan(v)) v = 0;
+                            if (f.scalar == ScalarKind::Int) {
+                                int32_t x = (int32_t)std::clamp(v, -2147483648.0, 2147483647.0);
+                                memcpy(base + at, &x, 4);
+                            } else {
+                                // A negative number wraps around, as it does in a shader.
+                                uint32_t x = (uint32_t)(int64_t)std::clamp(v, -2147483648.0, 4294967295.0);
+                                memcpy(base + at, &x, 4);
+                            }
                         }
                     }
             return;
@@ -514,29 +540,29 @@ void Renderer::setUniform(const std::string& path, const std::vector<double>& va
     throw GpuError("the shader has no uniform named '" + path + "'");
 }
 
-void Renderer::setTexture(const std::string& name, const TextureData& texture) {
+void Renderer::setTexture(const std::string& name, const TextureData& texture, Wrap wrap) {
     const ShaderParam* param = program_.findParam(name);
     if (!param || (param->kind != ParamKind::Texture && param->kind != ParamKind::CombinedTexture))
         throw GpuError("the shader has no texture named '" + name + "'");
     Image image = uploadTexture(gpu_, texture);
-    writeTextureDescriptor(*param, image.view);
+    writeTextureDescriptor(*param, image.view, wrap);
     auto old = textures_.find(name);
     if (old != textures_.end()) gpu_.destroy(old->second);
     textures_[name] = image;
 }
 
-void Renderer::setTexture(const std::string& name, const Image& image) {
+void Renderer::setTexture(const std::string& name, const Image& image, Wrap wrap) {
     const ShaderParam* param = program_.findParam(name);
     if (!param || (param->kind != ParamKind::Texture && param->kind != ParamKind::CombinedTexture))
         throw GpuError("the shader has no texture named '" + name + "'");
-    // Every texture is sampled with the one linear sampler for now.
+    // Every texture is sampled linearly for now.
     VkFormatProperties properties{};
     vkGetPhysicalDeviceFormatProperties(gpu_.physical, image.format, &properties);
     if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
         throw GpuError("texture '" + name + "': this device cannot filter that pass output (" +
                        (image.aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? "depth" : "its colour format") +
                        ") linearly, which gpuspy's sampler needs");
-    writeTextureDescriptor(*param, image.view);
+    writeTextureDescriptor(*param, image.view, wrap);
     auto old = textures_.find(name);
     if (old != textures_.end()) {
         gpu_.destroy(old->second);
