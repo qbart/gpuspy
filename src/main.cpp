@@ -270,6 +270,22 @@ void describe(const ShaderProgram& program, bool gridShown = false) {
         if (!gridShown)
             printf("\ncompute shader: groups of %ux%ux%u threads, one thread for each cell of the pass's "
                    "\"size\"\n", program.threads[0], program.threads[1], program.threads[2]);
+    } else if (program.traced()) {
+        auto list = [&](Stage stage, bool numbered) {
+            std::string names;
+            const std::vector<std::string> all = program.rayShaderNames(stage);
+            for (size_t i = 0; i < all.size(); i++)
+                names += (i ? ", " : "") + all[i] + (numbered ? " (" + std::to_string(i) + ")" : "");
+            return names.empty() ? std::string("(none)") : names;
+        };
+        printf("\nshaders that trace rays: the ray generation shader runs once for each cell of the pass's "
+               "\"size\"\n");
+        printf("  ray generation   %s\n", list(Stage::RayGeneration, false).c_str());
+        printf("  miss             %s    the number is the one TraceRay takes\n", list(Stage::Miss, true).c_str());
+        printf("  closest hit      %s    an object names its own with \"hit\"; the first is for the rest\n",
+               list(Stage::ClosestHit, false).c_str());
+        printf("  any hit          %s    for the objects that name one with \"anyHit\"\n",
+               list(Stage::AnyHit, false).c_str());
     } else if (program.meshed()) {
         const bool task = !program.taskSpirv.empty();
         printf("\nmesh shader: hands on up to %u vertices and %u primitives each time it runs; the mesh is cut "
@@ -311,7 +327,7 @@ int inspect(const std::string& path) {
             printf("shader  %s\n", pass.shader.c_str());
             if (program.compute())
                 printf("%s\n", describeCompute(program, pass.render.width, pass.render.height).c_str());
-            else
+            else if (!program.traced())
                 printMesh(pass.mesh, loadPassMesh(pass));
             describe(program, true);
         }
@@ -342,8 +358,14 @@ struct RunOptions {
 };
 
 void printStats(const Frame& frame, const std::vector<WatchStats>& stats) {
+    // A watch in a function that two stages call is in "both".
+    auto stageOf = [](const Watch& watch) {
+        return (watch.stages & (watch.stages - 1)) ? std::string("both") : watch.stage();
+    };
+    int wide = 8; // "ray generation" is longer than the rest
+    for (auto& watch : frame.watches) wide = std::max(wide, (int)stageOf(watch.watch).size());
     if (!frame.watches.empty())
-        printf("  %-5s %-8s %-24s %-7s %8s  %-28s %-28s %-28s %s\n", "line", "stage", "watch", "type", "pixels",
+        printf("  %-5s %-*s %-24s %-7s %8s  %-28s %-28s %-28s %s\n", "line", wide, "stage", "watch", "type", "pixels",
                "min", "max", "mean", "nan/inf");
     for (size_t w = 0; w < frame.watches.size(); w++) {
         auto& watch = frame.watches[w];
@@ -351,10 +373,8 @@ void printStats(const Frame& frame, const std::vector<WatchStats>& stats) {
         std::string name = (watch.watch.trigger ? "if " : "") + watch.watch.name;
         if (name.size() > 24) name = name.substr(0, 21) + "...";
         std::string bad = std::to_string(s.nanCount) + "/" + std::to_string(s.infCount);
-        // A watch in a function that both the vertex and the fragment shader call.
-        const uint32_t in = watch.watch.stages;
-        const std::string stage = (in & (in - 1)) ? "both" : watch.watch.stage();
-        printf("  %-5u %-8s %-24s %-7s %8u  %-28s %-28s %-28s %s\n", watch.watch.line, stage.c_str(), name.c_str(),
+        const std::string stage = stageOf(watch.watch);
+        printf("  %-5u %-*s %-24s %-7s %8u  %-28s %-28s %-28s %s\n", watch.watch.line, wide, stage.c_str(), name.c_str(),
                typeName(watch).c_str(), s.covered, joined(s.min, s.finite, watch.components).c_str(),
                joined(s.max, s.finite, watch.components).c_str(),
                joined(s.mean, s.finite, watch.components).c_str(), bad.c_str());

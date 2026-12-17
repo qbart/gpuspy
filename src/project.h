@@ -54,6 +54,10 @@ struct RayObject {
     std::string from; // "@mesh": the mesh of the pass itself, where its model puts it;
                       // "<pass>.mesh": that of another pass; empty: `own`
     Placed own;       // a mesh that is there for the rays alone
+    // With shaders that trace rays: the closest hit and the any hit shader
+    // that run for it, by the names of their entry points. Empty: the first
+    // closest hit shader of the file, and no any hit shader.
+    std::string hit, anyHit;
     std::string describe() const { return from.empty() ? own.mesh : from; }
 };
 

@@ -111,6 +111,8 @@ struct SessionPass {
 std::vector<std::string> describeMesh(const std::string& name, const MeshData& mesh);
 // The line they print about the grid a compute shader runs over.
 std::string describeCompute(const ShaderProgram& program, uint32_t width, uint32_t height);
+// The line about a pass whose shaders trace rays: which there are.
+std::string describeRays(const ShaderProgram& program, uint32_t width, uint32_t height, uint32_t depth);
 // The line about a pass that runs a mesh shader: its meshlets and its groups.
 std::string describeMeshShader(const ShaderProgram& program, uint32_t meshlets, uint32_t maxVertices,
                                uint32_t maxTriangles, uint32_t groups);

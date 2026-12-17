@@ -258,6 +258,11 @@ void readPass(Object& o, Pass& p, const std::string& directory, const std::strin
         if (!wireframe->is_boolean()) o.fail("wireframe", "must be true or false");
         p.render.wireframe = wireframe->get<bool>();
     }
+    if (auto* depth = o.get("rayDepth")) {
+        if (!depth->is_number_unsigned() || depth->get<uint64_t>() < 1 || depth->get<uint64_t>() > 1000)
+            o.fail("rayDepth", "must be a whole number of 1 or more");
+        p.render.rayDepth = depth->get<uint32_t>();
+    }
 
     if (auto* meshlets = o.get("meshlets")) {
         Object m(*meshlets, where + ": meshlets");
@@ -329,6 +334,12 @@ void readPass(Object& o, Pass& p, const std::string& directory, const std::strin
                     if (!mesh) throw std::runtime_error(where + ": \"mesh\" is required");
                     readMesh(*mesh, placed, object.own, directory, where);
                     readModel(placed, object.own, where);
+                    for (auto [key, name] : {std::pair<const char*, std::string*>{"hit", &object.hit}, {"anyHit", &object.anyHit}})
+                        if (auto* shader = placed.get(key)) {
+                            if (!shader->is_string() || shader->get<std::string>().empty())
+                                placed.fail(key, "must be the name of a shader's entry point");
+                            *name = shader->get<std::string>();
+                        }
                     placed.finish();
                 }
                 b.objects.push_back(std::move(object));

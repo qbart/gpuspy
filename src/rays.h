@@ -10,6 +10,12 @@
 
 namespace gpuspy {
 
+// Which shaders run for a mesh when shaders of their own trace the rays.
+struct RayHit {
+    uint32_t group = 0;  // its hit group, see ShaderProgram::hitGroup
+    bool opaque = true;  // false: an any hit shader gets a say in every hit
+};
+
 class RayScene {
 public:
     // Builds the triangles of every mesh into a structure of its own. A mesh
@@ -21,6 +27,9 @@ public:
 
     // Where each mesh is, as its model matrix.
     void place(const std::vector<Mat4>& transforms);
+    // What a hit of each mesh runs. Without this every mesh is opaque and in
+    // group 0, which is also all a ray query knows of.
+    void setHits(const std::vector<RayHit>& hits);
     // Records what it takes to make the structure agree with the last
     // place(): nothing when no mesh has moved since the last build.
     void build(VkCommandBuffer cmd);
@@ -45,6 +54,7 @@ private:
     Buffer instances_, topScratch_;
     VkDeviceAddress instancesAddress_ = 0, topScratchAddress_ = 0;
     std::vector<Mat4> placed_;
+    std::vector<RayHit> hits_;
     bool dirty_ = true;
     uint64_t triangles_ = 0;
 };

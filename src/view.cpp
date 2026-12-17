@@ -840,7 +840,7 @@ void Viewer::applyWireframe() {
     for (size_t i = 0; i < session_->passes.size(); i++) {
         Renderer& renderer = *session_->passes[i].renderer;
         const bool want = wireShown(i);
-        if (renderer.wireframe() != want && !renderer.setWireframe(want) && !renderer.program().compute())
+        if (renderer.wireframe() != want && !renderer.setWireframe(want) && !renderer.program().grid())
             refused = true;
     }
     if (refused) {
@@ -1825,9 +1825,18 @@ void Viewer::side() {
             ImGui::SameLine();
             if (ImGui::SmallButton("unpin")) pinned_ = false;
         }
+        // The names get the room the longest of them needs, within reason.
+        float widest = 0;
+        for (auto& listed : tiles_) {
+            if (listed.pass != tile->pass || listed.watch < 0 || (size_t)listed.watch >= frame.watches.size()) continue;
+            const Watch& watch = frame.watches[(size_t)listed.watch].watch;
+            widest = std::max(widest, ImGui::CalcTextSize(((watch.trigger ? "if " : "") + watch.name).c_str()).x);
+        }
+        const float room = ImGui::GetContentRegionAvail().x;
+        const float names = std::min(std::max(widest + ImGui::GetStyle().CellPadding.x * 2, room * 0.4f), room * 0.6f);
         if (ImGui::BeginTable("values", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-            ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch, 0.4f);
-            ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch, 0.6f);
+            ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthFixed, names);
+            ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::TextUnformatted("color");
@@ -1849,7 +1858,11 @@ void Viewer::side() {
                     stage = watch.watch.stage();
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
+                    // A heading takes the whole row, not just its column.
+                    const ImVec2 at = ImGui::GetCursorScreenPos();
+                    ImGui::PushClipRect(at, ImVec2(at.x + room, at.y + ImGui::GetTextLineHeightWithSpacing()), false);
                     ImGui::TextDisabled("%s", stageHeading(watch.watch).c_str());
+                    ImGui::PopClipRect();
                 }
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();

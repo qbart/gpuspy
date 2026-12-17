@@ -33,6 +33,10 @@ struct RenderSettings {
     CullMode cull = CullMode::Back;
     float clearColor[4] = {0, 0, 0, 1};
     bool wireframe = false; // draw the edges of the triangles instead of filling them
+    // How deep rays go when shaders trace them: 1 for rays from the ray
+    // generation shader alone, 2 when what they hit traces more. 0: 3, or as
+    // deep as the device goes if that is less.
+    uint32_t rayDepth = 0;
     // Shader vertex input name -> mesh stream name, for inputs that cannot be
     // matched automatically.
     std::map<std::string, std::string> vertexMap;
@@ -105,6 +109,10 @@ public:
     const Image& colorTarget() const { return color_; }
     const Image& depthTarget() const { return depth_; }
     bool compute() const { return program_.compute(); }
+    // Fills its picture cell by cell (a compute or a ray generation shader)
+    // rather than drawing a mesh: there is no depth target then.
+    bool grid() const { return program_.grid(); }
+    uint32_t rayDepth() const { return rayDepth_; }
     // How many groups of threads draw() runs along x and y.
     uint32_t groupsX() const { return (settings_.width + program_.threads[0] - 1) / program_.threads[0]; }
     uint32_t groupsY() const { return (settings_.height + program_.threads[1] - 1) / program_.threads[1]; }
@@ -145,7 +153,7 @@ public:
     // False when the shader writes depth itself. Watches then record the last
     // fragment drawn at each pixel rather than the visible one.
     bool watchesVisibleFragmentOnly() const {
-        return twoPass_ || program_.watches.empty() || program_.compute();
+        return twoPass_ || program_.watches.empty() || program_.grid();
     }
 
 private:
@@ -159,6 +167,7 @@ private:
                               bool colorWrite, bool lines);
     void createPipelines(bool lines);
     void createComputePipeline();
+    void createRayPipeline();
     void drawCompute(VkCommandBuffer cmd);
     void clearWatches(VkCommandBuffer cmd);
     void writeTextureDescriptor(const ShaderParam& param, VkImageView view, Wrap wrap);
@@ -190,6 +199,12 @@ private:
     std::set<std::string> unplaced_; // acceleration structures setRays() was not called for yet
     VkShaderModule fragmentEarlyModule_ = VK_NULL_HANDLE;
     VkShaderModule computeModule_ = VK_NULL_HANDLE;
+    // For shaders that trace rays: a module each, and the table of which
+    // runs when, in its three parts.
+    std::vector<VkShaderModule> rayModules_;
+    Buffer rayTable_;
+    VkStridedDeviceAddressRegionKHR rayGeneration_{}, rayMiss_{}, rayHit_{};
+    uint32_t rayDepth_ = 0;
     VkPipeline pipeline_ = VK_NULL_HANDLE;        // the only pipeline, or the watch pass
     VkPipeline depthPipeline_ = VK_NULL_HANDLE;   // depth pre-pass when watching
     // The same two drawing edges; made when wireframe is first asked for.

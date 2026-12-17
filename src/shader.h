@@ -66,7 +66,11 @@ struct VertexInput {
 };
 
 // The stages a shader can have, in the order they run.
-enum class Stage : uint32_t { Vertex, Hull, Domain, Geometry, Task, Mesh, Fragment, Compute, Count };
+enum class Stage : uint32_t {
+    Vertex, Hull, Domain, Geometry, Task, Mesh, Fragment, Compute,
+    RayGeneration, Miss, ClosestHit, AnyHit, // the shaders that trace rays between them
+    Count
+};
 const char* stageName(Stage stage);
 
 struct Watch {
@@ -89,9 +93,16 @@ struct Watch {
     std::string stage() const;
 };
 
+// One of the shaders that trace rays between them.
+struct RayShader {
+    std::string name; // of its entry point
+    Stage stage = Stage::RayGeneration;
+    std::vector<uint32_t> spirv;
+};
+
 // Either a vertex and a fragment shader that draw a mesh, with a hull and a
 // domain shader between them if it is tessellated, or a compute shader that
-// runs over a grid.
+// runs over a grid, or shaders that trace a ray for each cell of one.
 struct ShaderProgram {
     std::string path;
     std::vector<uint32_t> vertexSpirv;
@@ -114,8 +125,23 @@ struct ShaderProgram {
     std::vector<uint32_t> computeSpirv; // set instead of the two above for a compute shader
     uint32_t threads[3] = {1, 1, 1};    // its [numthreads]
     bool compute() const { return !computeSpirv.empty(); }
-    bool rayQuery = false;      // some stage traces rays
-    bool positionFetch = false; // and asks for the corners of the triangles they hit
+    // Set instead of all the above for shaders that trace rays: the ray
+    // generation shader first, then the miss shaders, the closest hit and
+    // the any hit ones, each kind in the order of the file.
+    std::vector<RayShader> rayShaders;
+    bool traced() const { return !rayShaders.empty(); }
+    // Fills a picture cell by cell rather than drawing a mesh into it.
+    bool grid() const { return compute() || traced(); }
+    std::vector<std::string> rayShaderNames(Stage stage) const;
+    // Which shaders run for what a ray hits is a "hit group": a closest hit
+    // and an any hit shader, either of which can be missing. There is one for
+    // every pair the shader allows, and this is the number of the one with
+    // the two named ("" for the first closest hit shader, and for no any hit
+    // shader). Throws std::runtime_error for a name the shader does not have.
+    uint32_t hitGroup(const std::string& closest, const std::string& any) const;
+    uint32_t hitGroupCount() const;
+    bool rayQuery = false;      // some stage traces rays inside itself
+    bool positionFetch = false; // some stage asks for the corners of the triangles its rays hit
     std::vector<ShaderParam> params;
     std::vector<VertexInput> vertexInputs;
     std::vector<Watch> watches;

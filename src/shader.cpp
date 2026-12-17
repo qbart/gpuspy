@@ -27,6 +27,10 @@ const char* stageName(Stage stage) {
     case Stage::Mesh: return "mesh";
     case Stage::Fragment: return "fragment";
     case Stage::Compute: return "compute";
+    case Stage::RayGeneration: return "ray generation";
+    case Stage::Miss: return "miss";
+    case Stage::ClosestHit: return "closest hit";
+    case Stage::AnyHit: return "any hit";
     default: return "none";
     }
 }
@@ -88,6 +92,9 @@ struct Build {
     int taskIndex = -1, meshIndex = -1; // a mesh shader in place of all the above
     int fragmentIndex = -1;
     int computeIndex = -1; // set, and the others not, for a compute shader
+    // Shaders that trace rays, also instead of the others: every entry point
+    // of theirs, with its stage.
+    std::vector<std::pair<int, Stage>> rays;
     int indexOf(Stage stage) const {
         return stage == Stage::Vertex ? vertexIndex : stage == Stage::Hull ? hullIndex
              : stage == Stage::Domain ? domainIndex : stage == Stage::Geometry ? geometryIndex
@@ -204,9 +211,35 @@ Build build(slang::IGlobalSession* global, const std::string& path, const std::s
         if (stage == SLANG_STAGE_MESH) first(b.meshIndex);
         if (stage == SLANG_STAGE_FRAGMENT) first(b.fragmentIndex);
         if (stage == SLANG_STAGE_COMPUTE) first(b.computeIndex);
+        if (stage == SLANG_STAGE_RAY_GENERATION) b.rays.push_back({(int)i, Stage::RayGeneration});
+        if (stage == SLANG_STAGE_MISS) b.rays.push_back({(int)i, Stage::Miss});
+        if (stage == SLANG_STAGE_CLOSEST_HIT) b.rays.push_back({(int)i, Stage::ClosestHit});
+        if (stage == SLANG_STAGE_ANY_HIT) b.rays.push_back({(int)i, Stage::AnyHit});
+        if (stage == SLANG_STAGE_INTERSECTION || stage == SLANG_STAGE_CALLABLE)
+            throw CompileError(path + ": '" + (entry->getName() ? entry->getName() : "") + "' is " +
+                               (stage == SLANG_STAGE_INTERSECTION ? "an intersection" : "a callable") +
+                               " shader, which gpuspy cannot run yet; of the shaders that trace rays it runs "
+                               "ray generation, miss, closest hit and any hit ones");
     }
     const bool draws = b.vertexIndex >= 0 || b.fragmentIndex >= 0 || b.hullIndex >= 0 || b.domainIndex >= 0 ||
                        b.geometryIndex >= 0 || b.meshIndex >= 0 || b.taskIndex >= 0;
+    if (!b.rays.empty()) {
+        if (draws || b.computeIndex >= 0)
+            throw CompileError(path + ": has shaders that trace rays (ray generation, miss, hit) next to an entry "
+                                      "point of another stage; a pass runs the one or the other, so give them a "
+                                      "file and a pass of their own");
+        size_t generators = 0, misses = 0;
+        for (auto& ray : b.rays) {
+            generators += ray.second == Stage::RayGeneration;
+            misses += ray.second == Stage::Miss;
+        }
+        if (generators != 1)
+            throw CompileError(path + ": has " + (generators ? "more than one" : "no") +
+                               " [shader(\"raygeneration\")] entry point; a pass starts its rays from one");
+        if (misses == 0)
+            throw CompileError(path + ": needs a [shader(\"miss\")] entry point, for the rays that hit nothing");
+        return b;
+    }
     if (b.computeIndex >= 0 && draws)
         throw CompileError(path + ": has a [shader(\"compute\")] entry point next to one of another stage; "
                                   "a pass runs either a compute shader or a vertex and a fragment "
@@ -880,6 +913,34 @@ std::vector<uint32_t> spirvOf(Build& b, int entryIndex) {
 static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::string& path,
                                     const CompileOptions& options);
 
+std::vector<std::string> ShaderProgram::rayShaderNames(Stage stage) const {
+    std::vector<std::string> names;
+    for (auto& shader : rayShaders)
+        if (shader.stage == stage) names.push_back(shader.name);
+    return names;
+}
+
+uint32_t ShaderProgram::hitGroupCount() const {
+    return (uint32_t)(std::max<size_t>(rayShaderNames(Stage::ClosestHit).size(), 1) *
+                      (rayShaderNames(Stage::AnyHit).size() + 1));
+}
+
+uint32_t ShaderProgram::hitGroup(const std::string& closest, const std::string& any) const {
+    auto place = [&](Stage stage, const std::string& name, const char* attribute) {
+        const std::vector<std::string> names = rayShaderNames(stage);
+        for (size_t i = 0; i < names.size(); i++)
+            if (names[i] == name) return (uint32_t)i;
+        std::string has;
+        for (auto& n : names) has += (has.empty() ? "" : ", ") + n;
+        throw std::runtime_error("the shader has no [shader(\"" + std::string(attribute) + "\")] entry point named '" +
+                                 name + "'" + (has.empty() ? "; it has none at all" : "; it has " + has));
+    };
+    const uint32_t anys = (uint32_t)rayShaderNames(Stage::AnyHit).size();
+    const uint32_t c = closest.empty() ? 0 : place(Stage::ClosestHit, closest, "closesthit");
+    const uint32_t a = any.empty() ? 0 : place(Stage::AnyHit, any, "anyhit") + 1;
+    return c * (anys + 1) + a;
+}
+
 std::string Watch::stage() const {
     std::string out;
     for (uint32_t i = 0; i < (uint32_t)Stage::Count; i++)
@@ -895,8 +956,8 @@ ShaderProgram Compiler::compile(const std::string& path, const CompileOptions& o
         // the helper functions; say what it means for the user.
         std::string message = e.what();
         if (message.find("gpuspyFragCoord") != std::string::npos || message.find("gpuspyThreadId") != std::string::npos)
-            message += "\ngpuspy: WATCH, WATCH_AS and CAPTURE_IF can only be used in a vertex, domain, geometry, fragment "
-                       "or compute shader (and functions it calls).";
+            message += "\ngpuspy: WATCH, WATCH_AS and CAPTURE_IF can only be used in a vertex, domain, geometry, mesh, "
+                       "fragment or compute shader, or one that traces rays (and functions it calls).";
         throw CompileError(message);
     }
 }
@@ -1014,9 +1075,16 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
             out.geometryVertices = executionMode(code, 26); // OutputVertices
             geometryInvocations = std::max(executionMode(code, 0), 1u); // Invocations
         }
+        const bool traced = !probe.rays.empty();
         if (compute)
             for (auto& w : out.watches) w.stages = 1u << (uint32_t)Stage::Compute;
-        if (!out.watches.empty() && !compute) {
+        for (auto& ray : probe.rays) {
+            if (out.watches.empty()) break;
+            const std::vector<uint32_t> keys = constantsOf(spirvOf(probe, ray.first));
+            for (auto& w : out.watches)
+                if (std::find(keys.begin(), keys.end(), w.hash) != keys.end()) w.stages |= 1u << (uint32_t)ray.second;
+        }
+        if (!out.watches.empty() && !compute && !traced) {
             for (Stage stage : {Stage::Vertex, Stage::Hull, Stage::Domain, Stage::Geometry, Stage::Task, Stage::Mesh,
                                 Stage::Fragment}) {
                 if (probe.indexOf(stage) < 0) continue;
@@ -1044,7 +1112,7 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
                 anyCarried = anyCarried || w.carried;
             }
         }
-        if (!compute) original = interfaceOf(probe);
+        if (!compute && !traced) original = interfaceOf(probe);
         if (anyCarried) {
             uint32_t next = 0;
             for (uint32_t location : original.carrierOut) next = std::max(next, location + 1);
@@ -1167,7 +1235,15 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
     }
 
     const bool compute = b.computeIndex >= 0;
-    if (compute) {
+    const bool traced = !b.rays.empty();
+    if (traced) {
+        for (Stage stage : {Stage::RayGeneration, Stage::Miss, Stage::ClosestHit, Stage::AnyHit})
+            for (auto& ray : b.rays) {
+                if (ray.second != stage) continue;
+                const char* name = b.layout->getEntryPointByIndex((unsigned)ray.first)->getName();
+                out.rayShaders.push_back({name ? name : "", stage, spirvOf(b, ray.first)});
+            }
+    } else if (compute) {
         out.computeSpirv = spirvOf(b, b.computeIndex);
         SlangUInt threads[3] = {1, 1, 1};
         b.layout->getEntryPointByIndex(b.computeIndex)->getComputeThreadGroupSize(3, threads);
@@ -1193,11 +1269,15 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
         }
     }
 
-    for (auto* code : {&out.vertexSpirv, &out.hullSpirv, &out.domainSpirv, &out.geometrySpirv, &out.taskSpirv,
-                       &out.meshSpirv, &out.fragmentSpirv, &out.computeSpirv}) {
-        const uint32_t rayQuery = 4472, rayQueryPositionFetch = 5391;
+    std::vector<const std::vector<uint32_t>*> codes{&out.vertexSpirv, &out.hullSpirv,     &out.domainSpirv,
+                                                    &out.geometrySpirv, &out.taskSpirv,   &out.meshSpirv,
+                                                    &out.fragmentSpirv, &out.computeSpirv};
+    for (auto& shader : out.rayShaders) codes.push_back(&shader.spirv);
+    for (auto* code : codes) {
+        const uint32_t rayQuery = 4472, rayQueryPositionFetch = 5391, rayTracingPositionFetch = 5336;
         out.rayQuery = out.rayQuery || hasCapability(*code, rayQuery);
-        out.positionFetch = out.positionFetch || hasCapability(*code, rayQueryPositionFetch);
+        out.positionFetch = out.positionFetch || hasCapability(*code, rayQueryPositionFetch) ||
+                            hasCapability(*code, rayTracingPositionFetch);
     }
 
     using Kind = slang::TypeReflection::Kind;
@@ -1258,7 +1338,7 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
         out.params.push_back(std::move(param));
     }
 
-    if (!compute) {
+    if (!compute && !traced) {
         if (b.vertexIndex >= 0) {
             auto* vertex = b.layout->getEntryPointByIndex(b.vertexIndex);
             for (unsigned i = 0; i < vertex->getParameterCount(); i++)

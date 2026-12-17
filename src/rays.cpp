@@ -57,9 +57,9 @@ VkAccelerationStructureGeometryKHR RayScene::instancesGeometry() const {
 }
 
 RayScene::RayScene(Gpu& gpu, const std::vector<const MeshData*>& meshes) : gpu_(gpu) {
-    if (!gpu_.rayQuery)
+    if (!gpu_.accelerationStructures)
         throw GpuError("this device (" + gpu_.deviceName + ") cannot trace rays: it has no acceleration "
-                       "structures or no ray queries");
+                       "structures");
     try {
         // The meshes first, one structure each, all built in one go.
         struct Pending {
@@ -177,6 +177,13 @@ RayScene::~RayScene() {
     gpu_.destroy(topScratch_);
 }
 
+void RayScene::setHits(const std::vector<RayHit>& hits) {
+    if (hits.size() != bottoms_.size()) throw GpuError("one hit group for every mesh the rays can hit, please");
+    hits_ = hits;
+    dirty_ = true;
+    placed_.clear(); // the next place() writes the instances again
+}
+
 void RayScene::place(const std::vector<Mat4>& transforms) {
     if (transforms.size() != bottoms_.size()) throw GpuError("one place for every mesh the rays can hit, please");
     if (!dirty_ && placed_.size() == transforms.size() &&
@@ -194,6 +201,10 @@ void RayScene::place(const std::vector<Mat4>& transforms) {
         // Rays hit a triangle from either side; a shader that wants only
         // the front asks for that in its ray flags.
         instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        if (i < hits_.size()) {
+            instance.instanceShaderBindingTableRecordOffset = hits_[i].group;
+            if (!hits_[i].opaque) instance.flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+        }
         VkAccelerationStructureDeviceAddressInfoKHR info{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
         info.accelerationStructure = bottoms_[i].structure;

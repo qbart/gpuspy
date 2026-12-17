@@ -64,8 +64,13 @@ public:
     bool wireframe = false;            // triangles can be drawn as their edges
     bool tessellation = false;         // hull and domain shaders
     bool geometry = false;             // geometry shaders
-    bool rayQuery = false;             // acceleration structures, and rays traced inside a shader
+    bool accelerationStructures = false; // meshes can be built into something rays can hit
+    bool rayQuery = false;             // rays traced inside a shader
+    bool rayTracing = false;           // rays traced by shaders of their own: ray generation, hit, miss
     bool positionFetch = false;        // a ray can ask for the corners of the triangle it hit
+    // Of the table that says which shader runs for what a ray does, and how
+    // deep a ray traced from a ray's shader can go.
+    uint32_t rayHandleSize = 0, rayHandleAlignment = 1, rayTableAlignment = 1, maxRayDepth = 0;
     bool meshShader = false;           // mesh shaders in place of the vertex shader
     bool taskShader = false;           // and task shaders in front of them
     uint32_t maxMeshVertices = 0, maxMeshPrimitives = 0; // the most one run of a mesh shader hands on

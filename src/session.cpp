@@ -32,6 +32,19 @@ std::string describeMeshShader(const ShaderProgram& program, uint32_t meshlets, 
     return text;
 }
 
+std::string describeRays(const ShaderProgram& program, uint32_t width, uint32_t height, uint32_t depth) {
+    auto list = [&](Stage stage) {
+        std::string names;
+        for (auto& name : program.rayShaderNames(stage)) names += (names.empty() ? "" : ", ") + name;
+        return names.empty() ? std::string("none") : names;
+    };
+    std::string text = "traced  " + std::to_string(width) + "x" + std::to_string(height) + " rays from " +
+                       list(Stage::RayGeneration) + ", up to " + std::to_string(depth) + " deep; miss: " +
+                       list(Stage::Miss) + "; closest hit: " + list(Stage::ClosestHit);
+    if (!program.rayShaderNames(Stage::AnyHit).empty()) text += "; any hit: " + list(Stage::AnyHit);
+    return text;
+}
+
 std::string describeCompute(const ShaderProgram& program, uint32_t width, uint32_t height) {
     const uint32_t* t = program.threads;
     const uint32_t groupsX = (width + t[0] - 1) / t[0], groupsY = (height + t[1] - 1) / t[1];
@@ -144,7 +157,7 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
             if (passList) say("target  %ux%u", pass.render.width, pass.render.height);
             else say("target  %ux%u, %u frame%s", pass.render.width, pass.render.height, project.frames, plural);
             MeshData mesh;
-            if (!program.compute()) {
+            if (!program.grid()) {
                 mesh = meshOf(pass);
                 for (auto& line : describeMesh(pass.mesh, mesh)) say("%s", line.c_str());
             }
@@ -161,6 +174,8 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                 say("%s", describeMeshShader(program, count, vertices, triangles, groups).c_str());
             }
             if (program.compute()) say("%s", describeCompute(program, pass.render.width, pass.render.height).c_str());
+            if (program.traced())
+                say("%s", describeRays(program, pass.render.width, pass.render.height, renderer.rayDepth()).c_str());
 
             // What the rays of a RaytracingAccelerationStructure can hit: the
             // meshes listed, each where its model puts it.
@@ -177,11 +192,12 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                         if (!source)
                             throw std::runtime_error("input \"" + path + "\": \"" + object->from +
                                                      "\" names the pass \"" + other + "\", which does not exist");
-                        if (programs[(size_t)(source - project.passes.data())].compute())
+                        const ShaderProgram& theirs = programs[(size_t)(source - project.passes.data())];
+                        if (theirs.grid())
                             throw std::runtime_error("input \"" + path + "\": \"" + object->from + "\" asks for the "
                                                      "mesh of " + (other.empty() ? "this pass" : "the pass \"" + other + "\"") +
-                                                     ", which runs a compute shader and has none; give a mesh "
-                                                     "of its own: { \"mesh\": \"sphere\" }");
+                                                     ", which " + (theirs.traced() ? "traces rays" : "runs a compute shader") +
+                                                     " and has none; give a mesh of its own: { \"mesh\": \"sphere\" }");
                         placed = source;
                     }
                     meshes.push_back(loadPassMesh(*placed));
@@ -191,9 +207,36 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                 for (auto& mesh : meshes) pointers.push_back(&mesh);
                 rays.scene = std::make_unique<RayScene>(gpu, pointers);
                 rays.meshes = std::move(meshes);
-                renderer.setRays(path, rays.scene->structure());
+                // Which hit shaders run for each, where shaders of their own
+                // trace the rays.
+                std::vector<RayHit> hits;
                 std::string names;
-                for (const RayObject* object : objects) names += (names.empty() ? "" : ", ") + object->describe();
+                for (size_t i = 0; i < objects.size(); i++) {
+                    const RayObject& object = *objects[i];
+                    std::string name = object.describe();
+                    if (program.traced()) {
+                        RayHit hit;
+                        try {
+                            hit.group = program.hitGroup(object.hit, object.anyHit);
+                        } catch (const std::runtime_error& e) {
+                            throw std::runtime_error("input \"" + path + "\": object " + std::to_string(i) + ": " + e.what());
+                        }
+                        hit.opaque = object.anyHit.empty();
+                        hits.push_back(hit);
+                        const std::vector<std::string> closest = program.rayShaderNames(Stage::ClosestHit);
+                        const std::string runs = !object.hit.empty() ? object.hit : closest.empty() ? "" : closest[0];
+                        if (!runs.empty() || !object.anyHit.empty())
+                            name += " (" + runs + (runs.empty() || object.anyHit.empty() ? "" : ", ") + object.anyHit + ")";
+                    } else if (!object.hit.empty() || !object.anyHit.empty()) {
+                        throw std::runtime_error("input \"" + path + "\": object " + std::to_string(i) + ": \"" +
+                                                 (object.hit.empty() ? "anyHit" : "hit") + "\" names a shader for "
+                                                 "rays that hit the mesh, and this pass has none: its rays are "
+                                                 "traced inside a shader, which sees to every hit itself");
+                    }
+                    names += (names.empty() ? "" : ", ") + name;
+                }
+                if (!hits.empty()) rays.scene->setHits(hits);
+                renderer.setRays(path, rays.scene->structure());
                 say("rays    %s can hit %s: %llu triangles in %zu mesh%s", path.c_str(), names.c_str(),
                     (unsigned long long)rays.scene->triangles(), objects.size(), objects.size() == 1 ? "" : "es");
                 state.textureNames[path] = names;
@@ -269,10 +312,12 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                         if (!source)
                             throw std::runtime_error(quoted + ": \"" + input.text + "\" names the pass \"" + other +
                                                      "\", which does not exist");
-                        if (programs[(size_t)(source - project.passes.data())].compute())
+                        const ShaderProgram& theirs = programs[(size_t)(source - project.passes.data())];
+                        if (theirs.grid())
                             throw std::runtime_error(quoted + ": \"" + input.text + "\" asks for the mesh of " +
                                                      (other.empty() ? "this pass" : "the pass \"" + other + "\"") +
-                                                     ", which runs a compute shader and has none");
+                                                     ", which " + (theirs.traced() ? "traces rays" : "runs a compute shader") +
+                                                     " and has none");
                         const MeshData& mesh = meshOf(*source);
                         if (part == "vertices") contents = packVertices(buffer, {&mesh}, pass.render.vertexMap);
                         else if (part == "indices") contents = packRows(buffer, numbers(mesh.indices), corners, "an index");
@@ -353,9 +398,10 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                                                      "\" is not rendered yet at this point; a pass can "
                                                      "only read passes listed above it");
                         const Renderer& earlier = *passes[source].renderer;
-                        if (depth && earlier.compute())
-                            throw std::runtime_error(quoted + ": the pass \"" + from + "\" runs a compute shader, "
-                                                     "which has no depth; its picture is \"" + from + ".color\"");
+                        if (depth && earlier.grid())
+                            throw std::runtime_error(quoted + ": the pass \"" + from + "\" " +
+                                                     (earlier.compute() ? "runs a compute shader" : "traces rays") +
+                                                     ", which leaves no depth; its picture is \"" + from + ".color\"");
                         renderer.setTexture(input.path, depth ? earlier.depthTarget() : earlier.colorTarget(),
                                             input.wrap);
                     } else if (!from.empty()) {
@@ -366,7 +412,7 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                     }
                     state.textureNames[input.path] = input.describe();
                 } else if (param && param->kind == ParamKind::StorageImage) {
-                    throw std::runtime_error(quoted + " is the image the compute shader writes to, which is "
+                    throw std::runtime_error(quoted + " is the image the shader writes to, which is "
                                              "the pass's own picture; it takes no input");
                 } else if (param && param->kind == ParamKind::Sampler) {
                     if (input.text != "repeat" && input.text != "clamp")
@@ -427,10 +473,11 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                 if ((p.kind == ParamKind::Texture || p.kind == ParamKind::CombinedTexture) && !bound.count(p.name))
                     say("note    texture %s has no input and is white", p.name.c_str());
                 if (p.kind == ParamKind::Rays && !bound.count(p.name)) {
-                    if (program.compute())
-                        throw std::runtime_error("\"" + p.name + "\" has no input, and a compute shader has no "
-                                                 "mesh for its rays to hit; list some under \"inputs\": \"" +
-                                                 p.name + "\": [{ \"mesh\": \"sphere\" }]");
+                    if (program.grid())
+                        throw std::runtime_error("\"" + p.name + "\" has no input, and a pass that " +
+                                                 (program.traced() ? "traces rays" : "runs a compute shader") +
+                                                 " has no mesh of its own for them to hit; list some under "
+                                                 "\"inputs\": \"" + p.name + "\": [{ \"mesh\": \"sphere\" }]");
                     RayObject own;
                     own.from = "@mesh";
                     placeRays(p.name, {&own});
@@ -440,12 +487,12 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                     say("note    buffer %s has no input and holds one element of zeros", p.name.c_str());
             }
             for (auto& [buffer, input] : buffers) fillBuffer(*buffer, *input);
-            if (program.compute()) {
+            if (program.grid()) {
                 bool writes = false;
                 for (auto& p : program.params) writes = writes || p.kind == ParamKind::StorageImage;
                 if (!writes)
-                    say("note    the compute shader has no RWTexture2D to write to, so the pass's picture "
-                        "stays the clear colour");
+                    say("note    the %s shader has no RWTexture2D to write to, so the pass's picture "
+                        "stays the clear colour", program.traced() ? "ray generation" : "compute");
             }
             size_t carried = 0;
             for (auto& watch : program.watches) carried += watch.carried;

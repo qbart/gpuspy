@@ -99,10 +99,26 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         const uint32_t layers = (uint32_t)program_.watches.size();
         const bool watching = layers > 0;
         const bool compute = program_.compute();
+        const bool traced = program_.traced();
+        const bool grid = compute || traced; // fills a picture cell by cell
         const bool meshed = program_.meshed();
         stages_ = compute  ? VK_SHADER_STAGE_COMPUTE_BIT
+                  : traced ? VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
+                                 VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR
                   : meshed ? VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT
                            : VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        const char* const gridShader = traced ? "ray generation shader" : "compute shader";
+        if (traced) {
+            if (!gpu_.rayTracing)
+                throw GpuError("the shader has shaders that trace rays (ray generation, miss, hit), and this "
+                               "device (" + gpu_.deviceName + ") cannot run those (VK_KHR_ray_tracing_pipeline)");
+            if (settings_.rayDepth > gpu_.maxRayDepth)
+                throw GpuError("\"rayDepth\" asks for rays " + std::to_string(settings_.rayDepth) +
+                               " deep; this device goes " + std::to_string(gpu_.maxRayDepth) + " deep at most");
+            // Deep enough for a hit shader to trace a ray whose hit shader
+            // traces one more, where the device goes that far.
+            rayDepth_ = settings_.rayDepth ? settings_.rayDepth : std::min(gpu_.maxRayDepth, 3u);
+        }
         if (meshed) {
             const bool task = !program_.taskSpirv.empty();
             if (task) stages_ |= VK_SHADER_STAGE_TASK_BIT_EXT;
@@ -139,7 +155,7 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                                          "`triangle ... input[3]`");
         }
 
-        if (!compute && program_.colorOutputCount != 1)
+        if (!grid && program_.colorOutputCount != 1)
             throw GpuError("the fragment shader must return exactly one colour (it returns " +
                            std::to_string(program_.colorOutputCount) + ")");
         if (layers > gpu_.properties.limits.maxImageArrayLayers)
@@ -175,20 +191,20 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         }
         const ShaderParam* output = nullptr; // the image a compute shader writes its picture to
         for (auto& p : program_.params) {
-            if (p.kind == ParamKind::Unsupported || (p.kind == ParamKind::StorageImage && !compute))
+            if (p.kind == ParamKind::Unsupported || (p.kind == ParamKind::StorageImage && !grid))
                 throw GpuError("shader parameter '" + p.name + "' of type '" + p.typeName +
                                "' is not supported yet (supported: ConstantBuffer, push constants, "
                                "Texture2D, Sampler2D, SamplerState, StructuredBuffer, "
-                               "RaytracingAccelerationStructure, and in a compute shader one RWTexture2D "
-                               "of floats)");
+                               "RaytracingAccelerationStructure, and in a compute or ray generation shader one "
+                               "RWTexture2D of floats)");
             if (p.kind == ParamKind::Rays) unplaced_.insert(p.name);
             if (p.kind != ParamKind::StorageImage) continue;
             if (output)
-                throw GpuError("the compute shader has two images to write to, '" + output->name + "' and '" +
-                               p.name + "'; a pass has one output for now");
+                throw GpuError(std::string("the ") + gridShader + " has two images to write to, '" + output->name +
+                               "' and '" + p.name + "'; a pass has one output for now");
             output = &p;
         }
-        if ((program_.rayQuery || !unplaced_.empty()) && !gpu_.rayQuery)
+        if ((program_.rayQuery || (!unplaced_.empty() && !traced)) && !gpu_.rayQuery)
             throw GpuError("the shader traces rays, and this device (" + gpu_.deviceName +
                            ") has no acceleration structures or no ray queries");
         if (program_.positionFetch && !gpu_.positionFetch)
@@ -207,7 +223,7 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                 throw GpuError("this device needs '" + output->name + "' to name its format: write "
                                "[format(\"rgba32f\")] or [format(\"rgba8\")] in front of it");
         }
-        if (compute && settings_.colorFormat == ColorFormat::Rgba8Srgb) settings_.colorFormat = ColorFormat::Rgba32f;
+        if (grid && settings_.colorFormat == ColorFormat::Rgba8Srgb) settings_.colorFormat = ColorFormat::Rgba32f;
 
         colorFormat_ = settings_.colorFormat == ColorFormat::Rgba8       ? VK_FORMAT_R8G8B8A8_UNORM
                        : settings_.colorFormat == ColorFormat::Rgba8Srgb ? VK_FORMAT_R8G8B8A8_SRGB
@@ -217,7 +233,7 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         // the first read().
         const VkImageUsageFlags readable = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                            VK_IMAGE_USAGE_SAMPLED_BIT; // later passes can read it
-        if (compute) {
+        if (grid) {
             color_ = gpu_.createImage(width, height, 1, colorFormat_,
                                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | readable,
                                       VK_IMAGE_ASPECT_COLOR_BIT, false);
@@ -428,6 +444,10 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
             createComputePipeline();
             return;
         }
+        if (traced) {
+            createRayPipeline();
+            return;
+        }
 
         // Vertex data: one buffer per mesh stream the shader reads.
         std::map<std::string, uint32_t> streamBinding;
@@ -512,6 +532,9 @@ void Renderer::destroyAll() {
     if (taskModule_) vkDestroyShaderModule(device, taskModule_, nullptr);
     if (fragmentEarlyModule_) vkDestroyShaderModule(device, fragmentEarlyModule_, nullptr);
     if (computeModule_) vkDestroyShaderModule(device, computeModule_, nullptr);
+    for (VkShaderModule module : rayModules_) vkDestroyShaderModule(device, module, nullptr);
+    rayModules_.clear();
+    gpu_.destroy(rayTable_);
     if (pipelineLayout_) vkDestroyPipelineLayout(device, pipelineLayout_, nullptr);
     if (descriptorPool_) vkDestroyDescriptorPool(device, descriptorPool_, nullptr);
     for (auto layout : setLayouts_) vkDestroyDescriptorSetLayout(device, layout, nullptr);
@@ -553,7 +576,7 @@ void Renderer::createPipelines(bool lines) {
 }
 
 bool Renderer::setWireframe(bool on) {
-    if (program_.compute() || (on && !gpu_.wireframe)) return false;
+    if (program_.grid() || (on && !gpu_.wireframe)) return false;
     if (on && !linePipeline_) createPipelines(true);
     wireframe_ = on;
     return true;
@@ -658,6 +681,100 @@ void Renderer::createComputePipeline() {
     info.layout = pipelineLayout_;
     check(vkCreateComputePipelines(gpu_.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline_),
           "creating the compute pipeline");
+}
+
+// The shaders that trace rays, and the table that says which of them runs
+// when: the ray generation shader, then the miss shaders, then a hit group
+// for every pair of a closest hit and an any hit shader (see
+// ShaderProgram::hitGroup).
+void Renderer::createRayPipeline() {
+    std::vector<VkPipelineShaderStageCreateInfo> stages;
+    std::vector<uint32_t> misses, closests, anys;
+    uint32_t generation = 0;
+    for (auto& shader : program_.rayShaders) {
+        rayModules_.push_back(createModule(gpu_, shader.spirv));
+        VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stage.module = rayModules_.back();
+        stage.pName = "main";
+        const uint32_t index = (uint32_t)stages.size();
+        switch (shader.stage) {
+        case Stage::Miss:
+            stage.stage = VK_SHADER_STAGE_MISS_BIT_KHR;
+            misses.push_back(index);
+            break;
+        case Stage::ClosestHit:
+            stage.stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+            closests.push_back(index);
+            break;
+        case Stage::AnyHit:
+            stage.stage = VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
+            anys.push_back(index);
+            break;
+        default:
+            stage.stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+            generation = index;
+            break;
+        }
+        stages.push_back(stage);
+    }
+
+    std::vector<VkRayTracingShaderGroupCreateInfoKHR> groups;
+    auto group = [&](VkRayTracingShaderGroupTypeKHR type, uint32_t general, uint32_t closest, uint32_t any) {
+        VkRayTracingShaderGroupCreateInfoKHR info{VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
+        info.type = type;
+        info.generalShader = general;
+        info.closestHitShader = closest;
+        info.anyHitShader = any;
+        info.intersectionShader = VK_SHADER_UNUSED_KHR;
+        groups.push_back(info);
+    };
+    const uint32_t none = VK_SHADER_UNUSED_KHR;
+    group(VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, generation, none, none);
+    for (uint32_t miss : misses) group(VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, miss, none, none);
+    const uint32_t hitGroups = program_.hitGroupCount();
+    for (uint32_t c = 0; c < std::max<size_t>(closests.size(), 1); c++)
+        for (uint32_t a = 0; a <= anys.size(); a++)
+            group(VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR, none, closests.empty() ? none : closests[c],
+                  a ? anys[a - 1] : none);
+
+    VkRayTracingPipelineCreateInfoKHR info{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+    info.stageCount = (uint32_t)stages.size();
+    info.pStages = stages.data();
+    info.groupCount = (uint32_t)groups.size();
+    info.pGroups = groups.data();
+    info.maxPipelineRayRecursionDepth = rayDepth_;
+    info.layout = pipelineLayout_;
+    check(vkCreateRayTracingPipelinesKHR(gpu_.device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline_),
+          "creating the ray tracing pipeline");
+
+    // The table: what the device calls each group, one after the other, in
+    // three parts that each start where the device wants a part to start.
+    const uint32_t handle = gpu_.rayHandleSize;
+    auto roundUp = [](VkDeviceSize value, VkDeviceSize to) { return (value + to - 1) / to * to; };
+    const VkDeviceSize stride = roundUp(handle, gpu_.rayHandleAlignment);
+    const VkDeviceSize part = gpu_.rayTableAlignment;
+    const VkDeviceSize missAt = roundUp(stride, part);
+    const VkDeviceSize hitAt = missAt + roundUp(stride * misses.size(), part);
+    const VkDeviceSize size = hitAt + roundUp(stride * hitGroups, part);
+    std::vector<uint8_t> handles((size_t)handle * groups.size());
+    check(vkGetRayTracingShaderGroupHandlesKHR(gpu_.device, pipeline_, 0, (uint32_t)groups.size(), handles.size(),
+                                               handles.data()),
+          "reading the shader group handles");
+    // Room to start the table on an address the device takes.
+    rayTable_ = gpu_.createBuffer(size + part, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR |
+                                                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    const VkDeviceAddress base = gpu_.address(rayTable_);
+    const VkDeviceSize start = roundUp(base, part) - base;
+    uint8_t* table = (uint8_t*)rayTable_.mapped + start;
+    memset(rayTable_.mapped, 0, (size_t)(size + part));
+    memcpy(table, handles.data(), handle);
+    for (size_t i = 0; i < misses.size(); i++)
+        memcpy(table + missAt + stride * i, handles.data() + (size_t)handle * (1 + i), handle);
+    for (uint32_t i = 0; i < hitGroups; i++)
+        memcpy(table + hitAt + stride * i, handles.data() + (size_t)handle * (1 + misses.size() + i), handle);
+    rayGeneration_ = {base + start, stride, stride};
+    rayMiss_ = {base + start + missAt, stride, stride * misses.size()};
+    rayHit_ = {base + start + hitAt, stride, stride * hitGroups};
 }
 
 void Renderer::writeSamplerDescriptor(const ShaderParam& param, Wrap wrap) {
@@ -839,20 +956,25 @@ void Renderer::drawCompute(VkCommandBuffer cmd) {
     transition(cmd, color_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
     clearWatches(cmd);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+    const VkPipelineBindPoint point = program_.traced() ? VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR
+                                                        : VK_PIPELINE_BIND_POINT_COMPUTE;
+    vkCmdBindPipeline(cmd, point, pipeline_);
     for (uint32_t i = 0; i < sets_.size(); i++)
-        if (sets_[i])
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, i, 1, &sets_[i], 0,
-                                    nullptr);
+        if (sets_[i]) vkCmdBindDescriptorSets(cmd, point, pipelineLayout_, i, 1, &sets_[i], 0, nullptr);
     if (spySetEnabled_)
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, program_.spySet, 1,
-                                &spySetEnabled_, 0, nullptr);
+        vkCmdBindDescriptorSets(cmd, point, pipelineLayout_, program_.spySet, 1, &spySetEnabled_, 0, nullptr);
     if (pushConstants_)
         for (auto& bp : buffers_)
             if (bp.param == pushConstants_)
                 vkCmdPushConstants(cmd, pipelineLayout_, stages_, 0, (uint32_t)bp.bytes.size(), bp.bytes.data());
-    // One thread for every cell of the grid, in whole groups.
-    vkCmdDispatch(cmd, groupsX(), groupsY(), 1);
+    if (program_.traced()) {
+        // The ray generation shader, once for every cell.
+        const VkStridedDeviceAddressRegionKHR callable{};
+        vkCmdTraceRaysKHR(cmd, &rayGeneration_, &rayMiss_, &rayHit_, &callable, settings_.width, settings_.height, 1);
+    } else {
+        // One thread for every cell of the grid, in whole groups.
+        vkCmdDispatch(cmd, groupsX(), groupsY(), 1);
+    }
 
     if (!program_.watches.empty()) {
         transition(cmd, watchValues_, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
@@ -864,7 +986,7 @@ void Renderer::drawCompute(VkCommandBuffer cmd) {
 void Renderer::draw(VkCommandBuffer cmd) {
     if (!unplaced_.empty())
         throw std::runtime_error("'" + *unplaced_.begin() + "' was not told what its rays can hit");
-    if (program_.compute()) {
+    if (program_.grid()) {
         drawCompute(cmd);
         return;
     }

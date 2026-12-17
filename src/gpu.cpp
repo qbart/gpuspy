@@ -207,21 +207,40 @@ Gpu::Gpu(const GpuOptions& options) {
     VkPhysicalDeviceRayQueryFeaturesKHR hasQueries{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR hasFetch{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR};
-    const bool rayExtensions = hasExtension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
-                               hasExtension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
-                               hasExtension(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR hasPipelines{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+    // Rays need something to hit, and then one of two ways to be traced:
+    // inside any shader (a ray query), or by shaders of their own.
+    const bool structureExtensions = hasExtension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+                                     hasExtension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    const bool queryExtension = hasExtension(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    const bool pipelineExtension = hasExtension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
     const bool fetchExtension = hasExtension(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME);
-    if (rayExtensions) {
+    if (structureExtensions) {
         VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         ask.pNext = &has12;
         has12.pNext = &hasStructures;
-        hasStructures.pNext = &hasQueries;
-        if (fetchExtension) hasQueries.pNext = &hasFetch;
+        void** next = &hasStructures.pNext;
+        if (queryExtension) *next = &hasQueries, next = &hasQueries.pNext;
+        if (pipelineExtension) *next = &hasPipelines, next = &hasPipelines.pNext;
+        if (fetchExtension) *next = &hasFetch;
         vkGetPhysicalDeviceFeatures2(physical, &ask);
     }
-    rayQuery = rayExtensions && has12.bufferDeviceAddress && hasStructures.accelerationStructure &&
-               hasQueries.rayQuery;
-    positionFetch = rayQuery && fetchExtension && hasFetch.rayTracingPositionFetch;
+    accelerationStructures = structureExtensions && has12.bufferDeviceAddress && hasStructures.accelerationStructure;
+    rayQuery = accelerationStructures && queryExtension && hasQueries.rayQuery;
+    rayTracing = accelerationStructures && pipelineExtension && hasPipelines.rayTracingPipeline;
+    positionFetch = accelerationStructures && fetchExtension && hasFetch.rayTracingPositionFetch;
+    if (rayTracing) {
+        VkPhysicalDeviceRayTracingPipelinePropertiesKHR limits{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 properties2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        properties2.pNext = &limits;
+        vkGetPhysicalDeviceProperties2(physical, &properties2);
+        rayHandleSize = limits.shaderGroupHandleSize;
+        rayHandleAlignment = std::max(limits.shaderGroupHandleAlignment, 1u);
+        rayTableAlignment = std::max(limits.shaderGroupBaseAlignment, 1u);
+        maxRayDepth = limits.maxRayRecursionDepth;
+    }
     // Mesh and task shaders.
     VkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
     if (hasExtension(VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
@@ -253,15 +272,20 @@ Gpu::Gpu(const GpuOptions& options) {
     VkPhysicalDeviceRayQueryFeaturesKHR queries{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR fetch{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR};
-    if (rayQuery) {
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR pipelines{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+    if (accelerationStructures) {
         f12.bufferDeviceAddress = VK_TRUE;
         structures.accelerationStructure = VK_TRUE;
         queries.rayQuery = VK_TRUE;
+        pipelines.rayTracingPipeline = VK_TRUE;
         fetch.rayTracingPositionFetch = VK_TRUE;
         f11.pNext = &f12;
         f12.pNext = &structures;
-        structures.pNext = &queries;
-        if (positionFetch) queries.pNext = &fetch;
+        void** next = &structures.pNext;
+        if (rayQuery) *next = &queries, next = &queries.pNext;
+        if (rayTracing) *next = &pipelines, next = &pipelines.pNext;
+        if (positionFetch) *next = &fetch;
     }
 
     VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -271,11 +295,12 @@ Gpu::Gpu(const GpuOptions& options) {
     std::vector<const char*> deviceExtensions;
     if (options.canPresent) deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (portabilitySubset) deviceExtensions.push_back(kPortabilitySubset);
-    if (rayQuery) {
+    if (accelerationStructures) {
         deviceExtensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
         deviceExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
-        deviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
     }
+    if (rayQuery) deviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    if (rayTracing) deviceExtensions.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
     if (positionFetch) deviceExtensions.push_back(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME);
     if (meshShader) deviceExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
     deviceInfo.enabledExtensionCount = (uint32_t)deviceExtensions.size();

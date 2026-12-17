@@ -15,12 +15,13 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 ```
 
 - **Watch anything.** `WATCH(x)` works in vertex, domain, geometry, mesh,
-  fragment and compute shaders and in the functions they call, on floats,
-  ints, uints, bools and vectors of them.
+  fragment and compute shaders, in the shaders that trace rays, and in the
+  functions they call, on floats, ints, uints, bools and vectors of them.
 - **More than two stages.** A hull and a domain shader, a geometry shader, or
   both, between the vertex and the fragment shader; a mesh shader with a task
-  shader in their place; rays traced inside a fragment or compute shader
-  against meshes the project file lists.
+  shader in their place; rays traced inside a fragment or compute shader, or
+  by ray generation, hit and miss shaders, against meshes the project file
+  lists.
 - **A project is two text files.** A `.slang` shader and a `.json` file that
   says what to draw it on and where each input comes from: numbers, formulas,
   colours, textures, gradients, the output of another pass.
@@ -47,6 +48,7 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 - [Geometry shaders](#geometry-shaders)
 - [Mesh shaders](#mesh-shaders)
 - [Ray queries](#ray-queries)
+- [Ray tracing shaders](#ray-tracing-shaders)
 - [Compute shaders](#compute-shaders)
 
 ## A look around
@@ -78,10 +80,15 @@ Each is a folder under [`examples/`](examples) with a project file to open:
 | ![vertex](docs/example-vertex.png) | ![compute](docs/example-compute.png) | ![water](docs/example-water.png) |
 | Watches in the vertex shader. | A compute shader whose picture a second pass reads. | Waves on a plane of 300 by 300 segments, with a ripple texture. |
 
-| [tessellation](examples/tessellation) | [geometry](examples/geometry) | [meshlets](examples/meshlets) | [rays](examples/rays) |
-|:---:|:---:|:---:|:---:|
-| ![tessellation](docs/example-tessellation.png) | ![geometry](docs/example-geometry.png) | ![meshlets](docs/example-meshlets.png) | ![rays](docs/example-rays.png) |
-| A hull and a domain shader cut 128 triangles finer near the camera. | A geometry shader moves the triangles of a sphere apart. | A mesh shader draws a sphere in meshlets; a task shader leaves some out. | A fragment shader that traces rays: shadows and a mirror. |
+| [tessellation](examples/tessellation) | [geometry](examples/geometry) | [meshlets](examples/meshlets) |
+|:---:|:---:|:---:|
+| ![tessellation](docs/example-tessellation.png) | ![geometry](docs/example-geometry.png) | ![meshlets](docs/example-meshlets.png) |
+| A hull and a domain shader cut 128 triangles finer near the camera. | A geometry shader moves the triangles of a sphere apart. | A mesh shader draws a sphere in meshlets; a task shader leaves some out. |
+
+| [rays](examples/rays) | [raytracing](examples/raytracing) |
+|:---:|:---:|
+| ![rays](docs/example-rays.png) | ![raytracing](docs/example-raytracing.png) |
+| A fragment shader that traces rays: shadows and a mirror. | Ray generation, miss, closest hit and any hit shaders: a mirror ball and a cube with holes. |
 
 ## Build
 
@@ -212,7 +219,7 @@ JSON, with comments allowed. This one is shortened from `examples/water`:
 
 | Key | What it sets | Without it |
 |---|---|---|
-| `"shader"` | The `.slang` file, relative to the project file: a vertex and a fragment shader, with a hull and a domain shader for [tessellation](#tessellation) or a [mesh shader](#mesh-shaders) in place of the vertex shader, or a [compute shader](#compute-shaders). | Required. |
+| `"shader"` | The `.slang` file, relative to the project file: a vertex and a fragment shader, with a hull and a domain shader for [tessellation](#tessellation) or a [mesh shader](#mesh-shaders) in place of the vertex shader; or a [compute shader](#compute-shaders); or [shaders that trace rays](#ray-tracing-shaders). | Required. |
 | `"size"` | Width and height of the picture. | `[512, 512]` |
 | `"mesh"` | What is drawn, see [Meshes](#meshes). | `"sphere"` |
 | `"camera"` | `target`, `distance`, `yaw`, `pitch`, `fov` (degrees), `near`, `far`. | 3 away, yaw 30, pitch 20, fov 45 |
@@ -224,6 +231,7 @@ JSON, with comments allowed. This one is shortened from `examples/water`:
 | `"cull"` | `back`, `front` or `none`. | `back` |
 | `"wireframe"` | `true` draws the edges of the triangles instead of filling them. | `false` |
 | `"meshlets"`, `"groups"` | How the mesh is cut up for a [mesh shader](#mesh-shaders), and how many groups of it a draw starts. | As the mesh shader needs. |
+| `"rayDepth"` | How deep rays go with [shaders that trace rays](#ray-tracing-shaders): 1 when only the ray generation shader traces, 2 when what its rays hit traces more, and so on. | 3, or as deep as the device goes |
 | `"matrixLayout"` | `row` or `column`: how matrices are laid out in the shader's buffers. | `row` |
 | `"frames"`, `"fps"` | How many frames the project has, and how fast they play. | 1 frame, 60 a second |
 | `"passes"` | Several passes instead of one shader, see [Several passes](#several-passes). | |
@@ -573,6 +581,95 @@ if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
 - `@invViewProj` turns a place in the picture back into the world, for the ray
   through a pixel.
 - The device has to have `VK_KHR_ray_query`; gpuspy says so when it has not.
+
+## Ray tracing shaders
+
+Rays can also have shaders of their own. A pass whose shader has a
+`[shader("raygeneration")]` entry point runs that once for every pixel of its
+`"size"`, and what a ray it traces does next runs another shader: a
+`[shader("closesthit")]` one for the nearest thing it hit, a
+`[shader("miss")]` one when it hit nothing, a `[shader("anyhit")]` one that
+can let it pass through. `examples/raytracing` has all four:
+
+![The raytracing example in the window: a sphere, a mirror ball and a cube full of holes on a checkered floor, with the watches of the ray generation and closest hit shaders for a pixel in the mirror](docs/window-raytracing.png)
+
+```slang
+RaytracingAccelerationStructure world;   // what the rays can hit
+RWTexture2D<float4> picture;             // the pass's picture
+
+struct Payload { float3 colour; float distance; };
+
+[shader("raygeneration")]
+void rayMain()
+{
+    uint2 pixel = DispatchRaysIndex().xy;
+    RayDesc ray = ...;                   // through the pixel, with @invViewProj
+    Payload payload = { float3(0), -1 };
+    TraceRay(world, RAY_FLAG_NONE, 0xff, 0, 0, 0 /* which miss shader */, ray, payload);
+    WATCH_AS("distance", payload.distance);
+    picture[pixel] = float4(payload.colour, 1);
+}
+
+[shader("miss")]
+void skyMiss(inout Payload payload) { payload.colour = float3(0.4, 0.6, 0.9); }
+
+[shader("closesthit")]
+void solidHit(inout Payload payload, in BuiltInTriangleIntersectionAttributes attributes)
+{
+    uint object = InstanceIndex();       // its place in the list
+    WATCH(object);
+    payload.colour   = ...;
+    payload.distance = RayTCurrent();
+}
+```
+
+```json
+"inputs": {
+  "world": [
+    { "mesh": { "shape": "plane", "size": [12, 12] } },
+    { "mesh": "sphere", "model": { "position": [0, 1, -1] }, "hit": "mirrorHit" },
+    { "mesh": "cube", "model": { "spinY": 30 }, "anyHit": "holesAnyHit" }
+  ]
+}
+```
+
+- **Which shader runs.** There is one ray generation shader. Miss shaders are
+  numbered in the order they are in the file, and `TraceRay` says which one
+  it wants. An object of the list names its closest hit shader with `"hit"`
+  and its any hit shader with `"anyHit"`; without `"hit"` it gets the first
+  closest hit shader of the file, without `"anyHit"` none, and its triangles
+  are opaque. The two offsets `TraceRay` takes for hit shaders stay 0.
+  `gpuspy inspect` lists the shaders and the numbers.
+- **What rays can hit** is listed as for [ray queries](#ray-queries). A pass
+  that traces rays draws no mesh, so there is no `"@mesh"`; `"<pass>.mesh"`
+  is the mesh of a pass that draws one, and gets the first closest hit
+  shader. The same buffers (`"world.vertices"`,
+  `"world.indices"`, `"world.objects"`) give the normal at a hit, with
+  `InstanceIndex()`, `PrimitiveIndex()` and the barycentrics a hit shader is
+  handed.
+- **Watches are kept for the pixel a ray was launched for**, in every one of
+  these shaders: `DispatchRaysIndex()` is the same all the way down. A watch
+  in a hit or miss shader has a value at the pixels whose rays ran it. When
+  a ray bounces, the same shader can run again for the same pixel, and the
+  value that stays is the last one written: in the picture above, the
+  pointer is on the cube as the mirror ball shows it, and `object` is the
+  cube's 3, written by the mirrored ray's hit. An any hit shader runs for
+  hits that turn out not to be the nearest, too.
+- **A hit shader can trace rays itself**, for a shadow or a mirror.
+  `"rayDepth"` in the project file says how deep that goes: 1 for rays from
+  the ray generation shader alone, 2 when their hit shaders trace, 3 (what a
+  pass gets without it, where the device goes that deep) when those rays'
+  hit shaders trace again. Tracing
+  deeper than that is an error the device need not report.
+- The picture is the `RWTexture2D` of floats the ray generation shader
+  writes, with the rules of a [compute shader's](#compute-shaders): `rgba32f`
+  unless told otherwise, cleared to the `"clearColor"`, no depth, read by
+  later passes as `"<pass>.color"`. `"camera"` matters as far as the shader
+  uses `@invViewProj` and `@cameraPosition`; the window's camera moves those.
+- Intersection shaders (shapes that are not triangles) and callable shaders
+  are not there yet, and gpuspy says so.
+- The device has to have `VK_KHR_ray_tracing_pipeline`. MoltenVK on macOS
+  has not.
 
 ## Compute shaders
 

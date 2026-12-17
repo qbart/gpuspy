@@ -45,9 +45,10 @@ README). Not there yet:
 
 A pass runs a vertex and a fragment shader, with a hull and a domain shader
 and a geometry shader between them if the shader has them; or a mesh shader,
-with a task shader if it has one, and a fragment shader; or a compute shader.
-A fragment or compute shader can trace rays. The rest, in the order they are
-planned:
+with a task shader if it has one, and a fragment shader; or a compute shader;
+or shaders that trace rays (ray generation, miss, closest hit, any hit). A
+fragment or compute shader can trace rays itself. All five steps that were
+planned are done; what each left out is what remains:
 
 1. **Tessellation** (hull and domain shader): done, see the README. Left out:
    - Watches in the vertex and the hull shader of a tessellated shader. The
@@ -73,9 +74,15 @@ planned:
      which keeps them near each other but leaves ragged edges; there are no
      cones for culling what faces away, and no levels of detail.
    - Buffers a shader writes to.
-5. **The ray tracing pipeline** (ray generation, closest hit, miss, any hit).
-   Every stage knows the pixel its ray was launched from, so a watch is kept
-   per pixel; with bounces the last one wins.
+5. **The ray tracing pipeline** (ray generation, miss, closest hit, any hit):
+   done, see the README. Left out:
+   - Intersection shaders, for shapes that are not triangles, and callable
+     shaders.
+   - A value for each bounce: a watch keeps the last one written for a pixel.
+   - Hit shaders for the `"@mesh"` and `"<pass>.mesh"` entries of a list,
+     which get the first closest hit shader; and several rays' worth of hit
+     shaders for one object (the offsets `TraceRay` takes).
+   - More than one ray generation shader in a file.
 
 MoltenVK on macOS is expected to run tessellation only. None of these has run
 on anything but a software renderer (llvmpipe) yet.

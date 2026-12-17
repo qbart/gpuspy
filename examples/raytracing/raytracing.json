@@ -1,0 +1,36 @@
+// Shaders that trace rays: ray generation, miss, closest hit and any hit; see
+// raytracing.slang.
+//   gpuspy view examples/raytracing/raytracing.json
+// It needs a device with a ray tracing pipeline (VK_KHR_ray_tracing_pipeline).
+{
+  "shader": "raytracing.slang",
+  "size": [512, 512],
+  "frames": 240,
+
+  // A ray from the camera, one from what it hit, and a shadow ray from there.
+  "rayDepth": 3,
+
+  "camera": { "target": [0, 0.6, 0], "distance": 8.6, "yaw": 18, "pitch": 14, "fov": 40 },
+
+  "inputs": {
+    "camera.invViewProj": "@invViewProj",
+    "camera.position": "@cameraPosition",
+    "light.direction": [0.5, 0.8, 0.35],
+    "light.time": "@time",
+
+    // What the rays can hit. InstanceIndex() in a hit shader is the place in
+    // this list. "hit" and "anyHit" name the shaders that run for an object;
+    // without "hit" it is the first closest hit shader of the file.
+    "world": [
+      { "mesh": { "shape": "plane", "size": [12, 12] } },
+      { "mesh": { "shape": "sphere", "radius": 0.6, "segments": 48 }, "model": { "position": [-1.7, 0.6, 0.9] } },
+      { "mesh": { "shape": "sphere", "radius": 1.0, "segments": 64 }, "model": { "position": [-0.2, 1.0, -1.1] },
+        "hit": "mirrorHit" },
+      { "mesh": { "shape": "cube", "size": 1.1 }, "model": { "position": [1.6, 0.75, 0.7], "spinY": 30 },
+        "anyHit": "holesAnyHit" }
+    ],
+    "worldVertices": "world.vertices",
+    "worldIndices": "world.indices",
+    "worldObjects": "world.objects"
+  }
+}

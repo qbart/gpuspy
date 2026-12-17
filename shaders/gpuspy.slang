@@ -24,6 +24,10 @@
 // tessellation the same goes for the domain shader, whose triangles are the
 // small ones it is run for; the vertex and the hull shader then cannot watch.
 //
+// In shaders that trace rays (ray generation, miss, closest hit, any hit) a
+// watch is kept for the pixel the ray was launched for. A ray that bounces
+// runs the same shaders again for the same pixel: the last value stays.
+//
 // Limits for now: each watch keeps one value per pixel or cell, so inside a
 // loop the last iteration wins, and a watch in a branch only has a value
 // where the branch ran.
@@ -107,6 +111,21 @@ void gpuspyStoreCell(uint layer, uint meta, float4 value)
     if (layer >= gpuspy_params.layerCount) return;
     uint3 id = gpuspyThreadId();
     // Groups of threads can reach past the edge of the grid.
+    uint width, height, layers;
+    gpuspy_values.GetDimensions(width, height, layers);
+    if (id.x >= width || id.y >= height || id.z != 0) return;
+    int3 at = int3(int2(id.xy), int(layer));
+    gpuspy_values[at] = value;
+    gpuspy_meta[at]   = meta;
+}
+
+// Shaders that trace rays keep their watches for the pixel the ray was
+// launched for, wherever the ray has got to: a hit or a miss shader of a
+// bounce writes to the same place, and the last to write is what is kept.
+void gpuspyStoreRay(uint layer, uint meta, float4 value)
+{
+    if (layer >= gpuspy_params.layerCount) return;
+    uint3 id = DispatchRaysIndex();
     uint width, height, layers;
     gpuspy_values.GetDimensions(width, height, layers);
     if (id.x >= width || id.y >= height || id.z != 0) return;
@@ -248,6 +267,14 @@ void gpuspyStore(uint keyHash, uint kind, uint components, float4 value)
         gpuspyStoreLayer(gpuspyLayerOf(keyHash), meta, value);
     case compute:
         gpuspyStoreCell(gpuspyLayerOf(keyHash), meta, value);
+    case raygen:
+        gpuspyStoreRay(gpuspyLayerOf(keyHash), meta, value);
+    case miss:
+        gpuspyStoreRay(gpuspyLayerOf(keyHash), meta, value);
+    case closesthit:
+        gpuspyStoreRay(gpuspyLayerOf(keyHash), meta, value);
+    case anyhit:
+        gpuspyStoreRay(gpuspyLayerOf(keyHash), meta, value);
     }
 #endif
 }
