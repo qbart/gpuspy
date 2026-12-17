@@ -84,6 +84,7 @@ const char* kindLabel(ParamKind kind) {
     case ParamKind::CombinedTexture: return "Sampler2D";
     case ParamKind::StorageImage: return "RWTexture2D";
     case ParamKind::Rays: return "RaytracingAccelerationStructure";
+    case ParamKind::Buffer: return "StructuredBuffer";
     default: return "unsupported";
     }
 }
@@ -244,7 +245,7 @@ void describe(const ShaderProgram& program, bool gridShown = false) {
     }
     if (!any) printf("  (none)\n");
 
-    printf("\ntextures and samplers:\n");
+    printf("\ntextures, samplers and buffers:\n");
     any = false;
     for (auto& p : program.params) {
         if (p.kind == ParamKind::UniformBuffer || p.kind == ParamKind::PushConstants) continue;
@@ -255,6 +256,13 @@ void describe(const ShaderProgram& program, bool gridShown = false) {
                : p.kind == ParamKind::Rays       ? "   (what rays can hit)"
                                                  : "");
         any = true;
+        // What one element of a buffer is made of.
+        if (p.kind == ParamKind::Buffer) {
+            printf("    %s, %u bytes each\n", p.typeName.c_str(), p.stride);
+            for (auto& f : p.elementFields)
+                printf("    %-28s %-10s offset %u\n", f.path.empty() ? "(the element)" : f.path.c_str(),
+                       f.typeName().c_str(), f.offset);
+        }
     }
     if (!any) printf("  (none)\n");
 

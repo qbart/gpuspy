@@ -83,6 +83,22 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
     say("device  %s%s", gpu.deviceName.c_str(), gpu.softwareDevice ? " (software renderer)" : "");
     if (passList) say("passes  %zu, %u frame%s", project.passes.size(), project.frames, plural);
 
+    // The mesh of a pass and its meshlets, loaded once however many buffers
+    // ask for them.
+    std::map<const Pass*, MeshData> meshes;
+    std::map<const Pass*, Meshlets> meshlets;
+    auto meshOf = [&](const Pass& pass) -> const MeshData& {
+        auto found = meshes.find(&pass);
+        if (found == meshes.end()) found = meshes.emplace(&pass, loadPassMesh(pass)).first;
+        return found->second;
+    };
+    auto meshletsOf = [&](const Pass& pass) -> const Meshlets& {
+        auto found = meshlets.find(&pass);
+        if (found == meshlets.end())
+            found = meshlets.emplace(&pass, buildMeshlets(meshOf(pass), pass.meshletVertices, pass.meshletTriangles)).first;
+        return found->second;
+    };
+
     // Set up the passes in order and connect each one's inputs to what its
     // shader declares.
     passes.resize(project.passes.size());
@@ -98,7 +114,7 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
             else say("target  %ux%u, %u frame%s", pass.render.width, pass.render.height, project.frames, plural);
             MeshData mesh;
             if (!program.compute()) {
-                mesh = loadPassMesh(pass);
+                mesh = meshOf(pass);
                 for (auto& line : describeMesh(pass.mesh, mesh)) say("%s", line.c_str());
             }
             state.renderer = std::make_unique<Renderer>(gpu, program, mesh, pass.render);
@@ -133,6 +149,7 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                 std::vector<const MeshData*> pointers;
                 for (auto& mesh : meshes) pointers.push_back(&mesh);
                 rays.scene = std::make_unique<RayScene>(gpu, pointers);
+                rays.meshes = std::move(meshes);
                 renderer.setRays(path, rays.scene->structure());
                 std::string names;
                 for (const RayObject* object : objects) names += (names.empty() ? "" : ", ") + object->describe();
@@ -141,6 +158,107 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                 state.textureNames[path] = names;
                 state.rays.push_back(std::move(rays));
             };
+
+            // What a StructuredBuffer holds: numbers written out in the
+            // project file, or part of a mesh.
+            auto fillBuffer = [&](const ShaderParam& buffer, const InputBinding& input) {
+                const std::string quoted = "input \"" + input.path + "\"";
+                BufferContents contents;
+                std::string holds;
+                if (input.text.empty()) {
+                    if (input.numbers.empty() || !input.formulas.empty() || input.isColour || !input.gradient.empty() ||
+                        !input.objects.empty())
+                        throw std::runtime_error(quoted + " is a buffer; give it a list of numbers or part of a "
+                                                 "mesh (\"@mesh.vertices\", \"@mesh.indices\", \"@mesh.meshlets\", ...)");
+                    const uint32_t each = buffer.elementComponents();
+                    if (each == 0 || input.numbers.size() % each)
+                        throw std::runtime_error(quoted + " takes " + std::to_string(each) + " number" +
+                                                 (each == 1 ? "" : "s") + " for each element, and " +
+                                                 std::to_string(input.numbers.size()) + " were given");
+                    contents = packRows(buffer, input.numbers, each, "the list");
+                    holds = "the numbers given";
+                } else {
+                    // "<what>.<part>": the mesh of a pass, or the meshes rays can hit.
+                    const size_t dot = input.text.rfind('.');
+                    const std::string what = dot == std::string::npos ? "" : input.text.substr(0, dot);
+                    const std::string part = dot == std::string::npos ? "" : input.text.substr(dot + 1);
+                    std::string other;
+                    const SessionRays* rays = nullptr;
+                    for (auto& candidate : state.rays)
+                        if (candidate.path == what) rays = &candidate;
+                    auto numbers = [](const std::vector<uint32_t>& from) {
+                        return std::vector<double>(from.begin(), from.end());
+                    };
+                    // Indices come one by one, or three to an element that
+                    // takes a whole triangle.
+                    const uint32_t corners = buffer.elementComponents() == 3 ? 3 : 1;
+                    if (rays) {
+                        std::vector<const MeshData*> meshes;
+                        for (auto& mesh : rays->meshes) meshes.push_back(&mesh);
+                        if (part == "vertices") {
+                            contents = packVertices(buffer, meshes, pass.render.vertexMap);
+                        } else if (part == "indices") {
+                            // Of all the meshes, each counting from where its
+                            // own vertices start in "<what>.vertices".
+                            std::vector<double> all;
+                            uint32_t firstVertex = 0;
+                            for (const MeshData* mesh : meshes) {
+                                for (uint32_t index : mesh->indices) all.push_back(index + firstVertex);
+                                firstVertex += mesh->vertexCount;
+                            }
+                            contents = packRows(buffer, all, corners, "an index");
+                        } else if (part == "objects") {
+                            std::vector<double> rows;
+                            uint32_t firstIndex = 0, firstVertex = 0;
+                            for (const MeshData* mesh : meshes) {
+                                for (uint32_t number : {firstIndex, (uint32_t)mesh->indices.size(), firstVertex, mesh->vertexCount})
+                                    rows.push_back(number);
+                                firstIndex += (uint32_t)mesh->indices.size();
+                                firstVertex += mesh->vertexCount;
+                            }
+                            contents = packRows(buffer, rows, 4, "an object");
+                        } else {
+                            throw std::runtime_error(quoted + ": \"" + input.text + "\" is no part of what the rays of \"" +
+                                                     what + "\" can hit; there are \"" + what + ".vertices\", \"" + what +
+                                                     ".indices\" and \"" + what + ".objects\"");
+                        }
+                        holds = part + " of what " + what + " can hit";
+                    } else if (parsePassMesh(what, other)) {
+                        const Pass* source = other.empty() ? &pass : project.findPass(other);
+                        if (!source)
+                            throw std::runtime_error(quoted + ": \"" + input.text + "\" names the pass \"" + other +
+                                                     "\", which does not exist");
+                        if (programs[(size_t)(source - project.passes.data())].compute())
+                            throw std::runtime_error(quoted + ": \"" + input.text + "\" asks for the mesh of " +
+                                                     (other.empty() ? "this pass" : "the pass \"" + other + "\"") +
+                                                     ", which runs a compute shader and has none");
+                        const MeshData& mesh = meshOf(*source);
+                        if (part == "vertices") contents = packVertices(buffer, {&mesh}, pass.render.vertexMap);
+                        else if (part == "indices") contents = packRows(buffer, numbers(mesh.indices), corners, "an index");
+                        else if (part == "meshlets") contents = packRows(buffer, meshletsOf(*source).ranges, 8, "a meshlet", 4);
+                        else if (part == "meshletVertices")
+                            contents = packRows(buffer, numbers(meshletsOf(*source).vertices), 1, "a meshlet's vertex");
+                        else if (part == "meshletTriangles")
+                            contents = packRows(buffer, numbers(meshletsOf(*source).triangles), 1, "a meshlet's triangle");
+                        else
+                            throw std::runtime_error(quoted + ": \"" + input.text + "\" is no part of a mesh; there are "
+                                                     "\"@mesh.vertices\", \"@mesh.indices\", \"@mesh.meshlets\", "
+                                                     "\"@mesh.meshletVertices\" and \"@mesh.meshletTriangles\"");
+                        holds = part + " of " + (other.empty() ? "the mesh" : "the mesh of " + other);
+                    } else {
+                        throw std::runtime_error(quoted + " is a buffer; give it a list of numbers, part of a mesh "
+                                                 "(\"@mesh.vertices\", \"@mesh.indices\", \"@mesh.meshlets\", "
+                                                 "\"@mesh.meshletVertices\", \"@mesh.meshletTriangles\", or the same "
+                                                 "after \"<pass>.mesh\") or of what rays can hit (\"<its input>.vertices\", "
+                                                 "\".indices\", \".objects\")");
+                    }
+                }
+                renderer.setBuffer(input.path, contents.bytes.data(), contents.bytes.size());
+                say("buffer  %s holds %s: %u element%s of %u bytes", input.path.c_str(), holds.c_str(), contents.count,
+                    contents.count == 1 ? "" : "s", buffer.stride);
+                state.textureNames[input.path] = input.text.empty() ? std::to_string(contents.count) + " elements" : input.text;
+            };
+            std::vector<std::pair<const ShaderParam*, const InputBinding*>> buffers; // filled once the rays are placed
 
             std::set<std::string> bound;
             for (auto& input : pass.inputs) {
@@ -155,7 +273,8 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                 const std::string quoted = "input \"" + input.path + "\"";
 
                 const bool isRays = param && param->kind == ParamKind::Rays;
-                if (!input.objects.empty() && !isRays && (param || isField))
+                if (!input.objects.empty() && !isRays && (param || isField) &&
+                    !(param && param->kind == ParamKind::Buffer))
                     throw std::runtime_error(quoted + " is a " + (isField ? field->typeName() : param->typeName) +
                                              "; meshes can only be given to a RaytracingAccelerationStructure");
 
@@ -173,6 +292,8 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                         objects.push_back(&named);
                     }
                     placeRays(input.path, objects);
+                } else if (param && param->kind == ParamKind::Buffer) {
+                    buffers.push_back({param, &input});
                 } else if (isTexture) {
                     if (!input.isTexture())
                         throw std::runtime_error(quoted + " is a texture; give it a texture name (white, black, "
@@ -268,7 +389,10 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                     placeRays(p.name, {&own});
                     say("note    %s has no input, so its rays can hit the pass's own mesh", p.name.c_str());
                 }
+                if (p.kind == ParamKind::Buffer && !bound.count(p.name))
+                    say("note    buffer %s has no input and holds one element of zeros", p.name.c_str());
             }
+            for (auto& [buffer, input] : buffers) fillBuffer(*buffer, *input);
             if (program.compute()) {
                 bool writes = false;
                 for (auto& p : program.params) writes = writes || p.kind == ParamKind::StorageImage;

@@ -38,6 +38,7 @@ enum class ParamKind {
     CombinedTexture, // Sampler2D
     StorageImage,    // RWTexture2D of floats: what a compute shader writes its picture to
     Rays,            // RaytracingAccelerationStructure: what the rays of a shader can hit
+    Buffer,          // StructuredBuffer<T>: a list of values gpuspy fills in
     Unsupported,
 };
 
@@ -50,6 +51,9 @@ struct ShaderParam {
     uint32_t size = 0;                // bytes, for buffers
     std::vector<UniformField> fields; // for buffers
     std::string imageFormat;          // storage images: the [format("...")] given, "" if none
+    uint32_t stride = 0;                     // buffers of values: bytes from one element to the next
+    std::vector<UniformField> elementFields; // and where the fields of one element are in it
+    uint32_t elementComponents() const;      // how many numbers one element holds
 };
 
 struct VertexInput {

@@ -1,7 +1,6 @@
 // Rays traced in a fragment shader: see rays.slang.
 //   gpuspy view examples/rays/rays.json
-// It needs a device with ray queries (VK_KHR_ray_query) and, for the normals,
-// VK_KHR_ray_tracing_position_fetch.
+// It needs a device with ray queries (VK_KHR_ray_query).
 {
   "shader": "rays.slang",
   "size": [768, 512],
@@ -26,10 +25,15 @@
     // in this list: 0 for the ground, 3 for the cube.
     "world": [
       { "mesh": { "shape": "plane", "size": 40 } },
-      { "mesh": { "shape": "sphere", "radius": 1, "segments": 160 }, "model": { "position": [-1.4, 1, -0.4] } },
-      { "mesh": { "shape": "sphere", "radius": 0.45, "segments": 96 }, "model": { "position": [0.3, 0.45, 1.5] } },
+      { "mesh": { "shape": "sphere", "radius": 1 }, "model": { "position": [-1.4, 1, -0.4] } },
+      { "mesh": { "shape": "sphere", "radius": 0.45 }, "model": { "position": [0.3, 0.45, 1.5] } },
       { "mesh": { "shape": "cube", "size": 1.4 },
         "model": { "position": [1.7, 0.7, -0.2], "rotateY": 20, "spinY": 40 } }
-    ]
+    ],
+
+    // The same meshes as buffers, for the normal where a ray hit.
+    "worldVertices": "world.vertices",
+    "worldIndices": "world.indices",
+    "worldObjects": "world.objects"
   }
 }

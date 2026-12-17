@@ -1,5 +1,7 @@
 #include "mesh.h"
 
+#include <cmath>
+
 #include "vecmath.h"
 
 #include <algorithm>
@@ -223,6 +225,66 @@ MeshData makeMesh(const MeshShape& shape) {
     if (shape.shape == "fullscreen") return fullscreen();
     throw std::runtime_error("unknown mesh '" + shape.shape + "' (use sphere, cube, plane, quad, fullscreen, "
                              "or a .obj, .gltf or .glb file)");
+}
+
+Meshlets buildMeshlets(const MeshData& mesh, uint32_t maxVertices, uint32_t maxTriangles) {
+    maxVertices = std::min(std::max(maxVertices, 3u), 256u);
+    maxTriangles = std::max(maxTriangles, 1u);
+    Meshlets out;
+    const MeshStream* position = mesh.find("position");
+    // Where a vertex of the mesh is in the meshlet being filled, if it is.
+    std::vector<uint32_t> place(mesh.vertexCount, 0), owner(mesh.vertexCount, UINT32_MAX);
+    uint32_t firstVertex = 0, firstTriangle = 0, current = 0;
+    auto finish = [&]() {
+        const uint32_t vertices = (uint32_t)out.vertices.size() - firstVertex;
+        const uint32_t triangles = (uint32_t)out.triangles.size() - firstTriangle;
+        if (triangles == 0) return;
+        // A sphere around its vertices: about their middle, out to the farthest.
+        double centre[3] = {0, 0, 0}, radius = 0;
+        if (position) {
+            auto at = [&](uint32_t v, uint32_t axis) {
+                const uint32_t index = out.vertices[firstVertex + v];
+                return axis < position->components ? (double)position->data[(size_t)index * position->components + axis] : 0.0;
+            };
+            for (uint32_t v = 0; v < vertices; v++)
+                for (uint32_t axis = 0; axis < 3; axis++) centre[axis] += at(v, axis) / vertices;
+            for (uint32_t v = 0; v < vertices; v++) {
+                double distance = 0;
+                for (uint32_t axis = 0; axis < 3; axis++) distance += (at(v, axis) - centre[axis]) * (at(v, axis) - centre[axis]);
+                radius = std::max(radius, std::sqrt(distance));
+            }
+        }
+        for (double number : {(double)firstVertex, (double)vertices, (double)firstTriangle, (double)triangles,
+                              centre[0], centre[1], centre[2], radius})
+            out.ranges.push_back(number);
+        firstVertex = (uint32_t)out.vertices.size();
+        firstTriangle = (uint32_t)out.triangles.size();
+        current++;
+    };
+    for (size_t t = 0; t + 2 < mesh.indices.size(); t += 3) {
+        const uint32_t corners[3] = {mesh.indices[t], mesh.indices[t + 1], mesh.indices[t + 2]};
+        uint32_t fresh = 0;
+        for (int i = 0; i < 3; i++) {
+            bool seen = owner[corners[i]] == current;
+            for (int j = 0; j < i; j++) seen = seen || corners[j] == corners[i];
+            fresh += !seen;
+        }
+        if ((uint32_t)out.vertices.size() - firstVertex + fresh > maxVertices ||
+            (uint32_t)out.triangles.size() - firstTriangle + 1 > maxTriangles)
+            finish();
+        uint32_t packed = 0;
+        for (int i = 0; i < 3; i++) {
+            if (owner[corners[i]] != current) {
+                owner[corners[i]] = current;
+                place[corners[i]] = (uint32_t)out.vertices.size() - firstVertex;
+                out.vertices.push_back(corners[i]);
+            }
+            packed |= place[corners[i]] << (8 * i);
+        }
+        out.triangles.push_back(packed);
+    }
+    finish();
+    return out;
 }
 
 std::string guessStream(const std::string& fieldName, const std::string& semantic,

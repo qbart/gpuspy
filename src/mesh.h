@@ -66,6 +66,22 @@ MeshData loadMesh(const std::string& file);
 // size the built-in shapes have unless told otherwise. Returns the scale that was applied.
 float fitToUnitSphere(MeshData& mesh);
 
+// A mesh cut into pieces small enough for a mesh shader to hand on in one go.
+struct Meshlets {
+    // Eight numbers for each: the first of its vertices in `vertices` and how
+    // many, the first of its triangles in `triangles` and how many, then a
+    // sphere around it: the centre and the radius.
+    std::vector<double> ranges;
+    std::vector<uint32_t> vertices;  // for each vertex of each meshlet, which of the mesh's it is
+    std::vector<uint32_t> triangles; // for each triangle of each meshlet, its corners as places among
+                                     // the meshlet's own vertices: a | b << 8 | c << 16
+    uint32_t count() const { return (uint32_t)(ranges.size() / 8); }
+};
+
+// Takes the triangles in the order the mesh has them and starts a new meshlet
+// whenever the next would not fit. At most 256 vertices each.
+Meshlets buildMeshlets(const MeshData& mesh, uint32_t maxVertices = 64, uint32_t maxTriangles = 124);
+
 // Maps a shader vertex input to a stream name by its semantic or field name
 // ("POSITION", "inPos", "TEXCOORD1", ...). Returns "" when nothing matches.
 std::string guessStream(const std::string& fieldName, const std::string& semantic,

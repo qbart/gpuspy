@@ -163,8 +163,9 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
             if (p.kind == ParamKind::Unsupported || (p.kind == ParamKind::StorageImage && !compute))
                 throw GpuError("shader parameter '" + p.name + "' of type '" + p.typeName +
                                "' is not supported yet (supported: ConstantBuffer, push constants, "
-                               "Texture2D, Sampler2D, SamplerState, RaytracingAccelerationStructure, and "
-                               "in a compute shader one RWTexture2D of floats)");
+                               "Texture2D, Sampler2D, SamplerState, StructuredBuffer, "
+                               "RaytracingAccelerationStructure, and in a compute shader one RWTexture2D "
+                               "of floats)");
             if (p.kind == ParamKind::Rays) unplaced_.insert(p.name);
             if (p.kind != ParamKind::StorageImage) continue;
             if (output)
@@ -260,6 +261,9 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                 break;
             case ParamKind::Rays:
                 addBinding(p.set, p.binding, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+                break;
+            case ParamKind::Buffer:
+                addBinding(p.set, p.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
                 break;
             default:
                 break;
@@ -369,6 +373,10 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                 write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
                 write.pImageInfo = &imageInfo;
                 vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
+            } else if (p.kind == ParamKind::Buffer) {
+                // One element of zeros until setBuffer() gives it more.
+                const std::vector<uint8_t> zeros(std::max<uint32_t>(p.stride, 16), 0);
+                setBuffer(p.name, zeros.data(), zeros.size());
             } else if (p.kind == ParamKind::Rays) {
                 // Nothing stands in for what rays can hit: setRays() has to
                 // be called before the first draw().
@@ -486,6 +494,8 @@ void Renderer::destroyAll() {
     for (auto& [name, image] : textures_) gpu_.destroy(image);
     gpu_.destroy(whiteTexture_);
     for (auto& bp : buffers_) gpu_.destroy(bp.buffer);
+    for (auto& [name, buffer] : lists_) gpu_.destroy(buffer);
+    lists_.clear();
     for (auto& b : vertexBuffers_) gpu_.destroy(b);
     for (Buffer* b : {&indexBuffer_, &colorReadback_, &valuesReadback_, &metaReadback_, &probeReadback_,
                       &spyEnabled_, &spyDisabled_})
@@ -628,6 +638,25 @@ void Renderer::writeSamplerDescriptor(const ShaderParam& param, Wrap wrap) {
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     write.pImageInfo = &imageInfo;
+    vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
+}
+
+void Renderer::setBuffer(const std::string& name, const void* data, size_t bytes) {
+    const ShaderParam* param = program_.findParam(name);
+    if (!param || param->kind != ParamKind::Buffer)
+        throw std::runtime_error("'" + name + "' is not a StructuredBuffer of the shader");
+    vkDeviceWaitIdle(gpu_.device);
+    Buffer& buffer = lists_[name];
+    gpu_.destroy(buffer);
+    buffer = gpu_.createBuffer(std::max<size_t>(bytes, 16), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    if (bytes) memcpy(buffer.mapped, data, bytes);
+    VkDescriptorBufferInfo info{buffer.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = sets_[param->set];
+    write.dstBinding = param->binding;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &info;
     vkUpdateDescriptorSets(gpu_.device, 1, &write, 0, nullptr);
 }
 

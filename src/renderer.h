@@ -85,6 +85,9 @@ public:
     // depthTarget() of a renderer that runs earlier in the frame. That
     // renderer has to outlive this one's use of it.
     void setTexture(const std::string& name, const Image& image, Wrap wrap = Wrap::Repeat);
+    // Fills a StructuredBuffer: `bytes` of elements laid out as the shader
+    // declares them (see buffers.h). Until then it holds one element of zeros.
+    void setBuffer(const std::string& name, const void* data, size_t bytes);
     // Says what the rays traced through a RaytracingAccelerationStructure can
     // hit. Every one the shader has needs this before the first draw(), and
     // the structure has to outlive the renderer's use of it.
@@ -193,6 +196,7 @@ private:
     std::map<std::string, Image> textures_;
 
     std::vector<BufferParam> buffers_;
+    std::map<std::string, Buffer> lists_; // what each StructuredBuffer holds
     const ShaderParam* pushConstants_ = nullptr;
 
     std::vector<Buffer> vertexBuffers_;

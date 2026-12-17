@@ -28,6 +28,12 @@ const char* stageName(Stage stage) {
 }
 
 
+uint32_t ShaderParam::elementComponents() const {
+    uint32_t total = 0;
+    for (auto& field : elementFields) total += field.componentCount();
+    return total;
+}
+
 std::string UniformField::typeName() const {
     const char* base = scalar == ScalarKind::Float ? "float"
                      : scalar == ScalarKind::Int   ? "int"
@@ -1000,6 +1006,17 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
             bool readOnly = type->getResourceAccess() == SLANG_RESOURCE_ACCESS_READ;
             if (shape == SLANG_ACCELERATION_STRUCTURE) {
                 param.kind = ParamKind::Rays;
+            } else if (shape == SLANG_STRUCTURED_BUFFER && readOnly) {
+                auto* element = type->getElementTypeLayout();
+                if (element) {
+                    param.kind = ParamKind::Buffer;
+                    param.stride = (uint32_t)element->getStride(Category::Uniform);
+                    collectFields(element, "", 0, true, options.columnMajor, param.elementFields);
+                    for (auto& field : param.elementFields)
+                        if (field.rows > 1)
+                            throw CompileError(path + ": '" + param.name + "' has a matrix in its elements ('" +
+                                               field.path + "'), which gpuspy cannot fill in yet");
+                }
             } else if (plain2D && readOnly) {
                 param.kind = (shape & SLANG_TEXTURE_COMBINED_FLAG) ? ParamKind::CombinedTexture
                                                                    : ParamKind::Texture;

@@ -313,6 +313,7 @@ value. `gpuspy inspect` lists the inputs a shader has.
 | `"#ff8800"` on a texture | A texture of that one colour. |
 | `{ "gradient": ["#000000", "#ff8800", "#ffffff"] }` | A texture 256 pixels wide that runs through the colours from left to right, evenly spaced. |
 | `"scene.color"`, `"scene.depth"` | What the pass `scene`, listed earlier, drew. |
+| `[[1, 0, 0], [0, 1, 0]]`, `"@mesh.vertices"` on a `StructuredBuffer` | A list of values, or part of a mesh: see [Buffers](#buffers). |
 | `"@mesh"`, `[{ "mesh": "sphere" }, ...]` on a `RaytracingAccelerationStructure` | What rays can hit: see [Ray queries](#ray-queries). |
 | `"clamp"`, `"repeat"` on a `SamplerState` | How that sampler treats coordinates outside 0..1. It repeats unless told otherwise. |
 
@@ -334,6 +335,29 @@ the way the `SamplerState` it is sampled with does, so set it there.
 
 In the window, numbers and colours can be edited; formulas and computed values
 are shown as they reach the shader.
+
+### Buffers
+
+A `StructuredBuffer<T>` is a list of values. It gets numbers written out in
+the project file, one row to an element, or part of a mesh:
+
+```slang
+struct Vertex { float3 position; float3 normal; float2 uv; };
+StructuredBuffer<Vertex> vertices;   // "@mesh.vertices"
+StructuredBuffer<uint>   indices;    // "@mesh.indices"
+StructuredBuffer<float3> palette;    // [[1, 0.2, 0.1], [0.1, 1, 0.2]]
+```
+
+| Written as | What the buffer holds |
+|---|---|
+| `[[1, 0.2, 0.1], [0.1, 1, 0.2]]` | Those numbers, as many to an element as it has components. |
+| `"@mesh.vertices"` | The vertices of the pass's mesh. Each field of the element gets the mesh attribute it is named for (`position`, `normal`, `uv`, `tangent`, `color`), the way a vertex input does; a field that is left out is left out. |
+| `"@mesh.indices"` | The corners of its triangles as places in that list: one to a `uint`, or a triangle to a `uint3`. |
+| `"scene.mesh.vertices"` | The same of the mesh of the pass `scene`. |
+| `"world.vertices"`, `"world.indices"`, `"world.objects"` | The meshes the rays of `world` can hit: see [Ray queries](#ray-queries). |
+
+`gpuspy inspect` shows how many bytes an element takes and where its fields
+are in it. A buffer is filled when the project loads and is not written to.
 
 ## Several passes
 
@@ -459,11 +483,18 @@ if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
 - Meshes move with their models (`"spinY"`, or the Model rows in the window).
 - Triangles are hit from either side unless the ray's flags say otherwise.
   All of them are opaque.
-- The corners of the triangle that was hit
-  (`CommittedGetIntersectionTriangleVertexPositions()`), which is what the
-  example makes its normals from, need a device with
-  `VK_KHR_ray_tracing_position_fetch`. Nothing else of a mesh reaches the
-  shader yet: no normals or uvs of the hit.
+- The normal, the uv or anything else of the mesh where a ray hit comes from
+  [buffers](#buffers) that hold the same meshes: `"world.vertices"` (all their
+  vertices, one mesh after the other), `"world.indices"` (the corners of all
+  their triangles, as places in that list) and `"world.objects"` (for each
+  mesh four `uint`s: its first index, how many, its first vertex, how many).
+  The corners of the triangle a ray hit are then
+  `indices[objects[query.CommittedInstanceIndex()].firstIndex + query.CommittedPrimitiveIndex() * 3]`
+  and the two after it, and `query.CommittedTriangleBarycentrics()` says how
+  near the hit is to the second and the third. The example makes its normals
+  this way.
+- `CommittedGetIntersectionTriangleVertexPositions()` works on devices with
+  `VK_KHR_ray_tracing_position_fetch`.
 - `@invViewProj` turns a place in the picture back into the world, for the ray
   through a pixel.
 - The device has to have `VK_KHR_ray_query`; gpuspy says so when it has not.

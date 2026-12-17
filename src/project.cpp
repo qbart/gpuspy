@@ -259,6 +259,20 @@ void readPass(Object& o, Pass& p, const std::string& directory, const std::strin
         p.render.wireframe = wireframe->get<bool>();
     }
 
+    if (auto* meshlets = o.get("meshlets")) {
+        Object m(*meshlets, where + ": meshlets");
+        auto count = [&](const char* key, uint32_t& out, uint32_t most) {
+            const json* v = m.get(key);
+            if (!v) return;
+            if (!v->is_number_unsigned() || v->get<uint64_t>() < 3 || v->get<uint64_t>() > most)
+                m.fail(key, "must be a whole number from 3 to " + std::to_string(most));
+            out = v->get<uint32_t>();
+        };
+        count("vertices", p.meshletVertices, 256);
+        count("triangles", p.meshletTriangles, 100000);
+        m.finish();
+    }
+
     if (auto* camera = o.get("camera")) {
         Object c(*camera, where + ": camera");
         c.numbers("target", p.camera.target);

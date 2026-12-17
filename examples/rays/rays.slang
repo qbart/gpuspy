@@ -27,6 +27,24 @@ ConstantBuffer<Look>   look;
 // which by its place in that list.
 RaytracingAccelerationStructure world;
 
+// The same meshes as buffers, to look up what a ray hit: all their vertices
+// one after the other ("world.vertices"; a field gets the mesh attribute it
+// is named for), the corners of all their triangles as places in that list
+// ("world.indices"), and where each mesh starts ("world.objects").
+struct WorldVertex
+{
+    float3 normal;
+};
+
+struct WorldObject
+{
+    uint firstIndex, indexCount, firstVertex, vertexCount;
+};
+
+StructuredBuffer<WorldVertex> worldVertices;
+StructuredBuffer<uint>        worldIndices;
+StructuredBuffer<WorldObject> worldObjects;
+
 static const uint kGround = 0;
 static const uint kCube   = 3;
 
@@ -50,7 +68,7 @@ struct Hit
     bool   found;
     float  distance;
     float3 position;
-    float3 normal; // of the triangle, turned to face where the ray came from
+    float3 normal; // of the surface, turned to face where the ray came from
     uint   object; // its place in the project file's list
 };
 
@@ -74,14 +92,14 @@ Hit trace(float3 origin, float3 direction)
     hit.position = origin + direction * hit.distance;
     hit.object   = query.CommittedInstanceIndex();
 
-    // The corners of the triangle, as the mesh has them, and where its model
-    // puts them. (This needs a device with VK_KHR_ray_tracing_position_fetch.)
-    float3   corners[3] = query.CommittedGetIntersectionTriangleVertexPositions();
-    float3x4 toWorld    = query.CommittedObjectToWorld3x4();
-    float3 a = mul(toWorld, float4(corners[0], 1.0));
-    float3 b = mul(toWorld, float4(corners[1], 1.0));
-    float3 c = mul(toWorld, float4(corners[2], 1.0));
-    hit.normal = normalize(cross(b - a, c - a));
+    // The normal there: those of the triangle's three corners, blended by
+    // how near the hit is to each, then turned the way the model turns the mesh.
+    uint   corner = worldObjects[hit.object].firstIndex + query.CommittedPrimitiveIndex() * 3;
+    float2 near   = query.CommittedTriangleBarycentrics();
+    float3 normal = worldVertices[worldIndices[corner]].normal * (1.0 - near.x - near.y) +
+                    worldVertices[worldIndices[corner + 1]].normal * near.x +
+                    worldVertices[worldIndices[corner + 2]].normal * near.y;
+    hit.normal = normalize(mul(query.CommittedObjectToWorld3x4(), float4(normal, 0.0)));
     if (dot(hit.normal, direction) > 0.0) hit.normal = -hit.normal;
     return hit;
 }

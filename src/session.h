@@ -5,6 +5,7 @@
 #include "capture.h"
 #include "gpu.h"
 #include "inspect.h"
+#include "buffers.h"
 #include "project.h"
 #include "rays.h"
 #include "shader.h"
@@ -91,6 +92,7 @@ struct SessionRays {
     std::string path;                   // the shader's name for it
     std::unique_ptr<RayScene> scene;
     std::vector<const Placed*> objects; // where each mesh is, asked again every frame
+    std::vector<MeshData> meshes;       // the meshes themselves, for buffers that hold them
 };
 
 struct SessionPass {

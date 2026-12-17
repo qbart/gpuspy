@@ -54,11 +54,9 @@ they are planned:
    - Patches other than the mesh's triangles: quads for the built-in plane,
      or control points from a file.
 2. **Ray queries**: done, see the README. Left out:
-   - The normals, uvs and other attributes of the mesh that was hit; they
-     come with buffers as inputs (4). Until then a shader has the corners of
-     the triangle, on devices that can tell.
    - Triangles that are not opaque (any-hit decisions in the shader's loop
      work, but no mesh can be marked as needing them).
+   - Textures of the meshes that are hit: a list of objects has no materials.
 3. **Geometry shader**: done, see the README. Left out:
    - Watches in the stages before it.
    - Inputs other than triangles (points, lines, adjacency), which need the
