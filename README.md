@@ -1,8 +1,12 @@
 # gpuspy
 
-A code-driven playground for testing Slang shaders on Vulkan. You mark values
-in the shader itself and gpuspy shows them as pictures and statistics, and
-captures the frames you care about.
+**See inside your shaders.** gpuspy is a playground for
+[Slang](https://shader-slang.org) shaders on Vulkan that you drive from code:
+mark a value in the shader, and gpuspy shows it as a picture with its minimum,
+maximum and mean, reads it under the mouse, and captures the frames you care
+about.
+
+![The gpuspy window showing a water shader: the watches of the vertex and the fragment shader on the left, the picture in the middle, the values at the pixel under the mouse on the right](docs/window-water.png)
 
 ```slang
 float3 n = normalize(input.normal);
@@ -10,13 +14,69 @@ WATCH(n);                       // a picture and min/max/mean of n
 CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 ```
 
+- **Watch anything, in any stage.** `WATCH(x)` works in vertex, fragment and
+  compute shaders and in the functions they call, on floats, ints, uints,
+  bools and vectors of them.
+- **A project is two text files.** A `.slang` shader and a `.json` file that
+  says what to draw it on and where each input comes from: numbers, formulas,
+  colours, textures, gradients, the output of another pass.
+- **A window, or none.** `gpuspy view` plays the project and reloads when a
+  file changes. `gpuspy run` renders without a window and writes statistics,
+  pictures and `.npy` arrays for scripts and tests.
+- **Catch the bad frame.** On a frame where a `CAPTURE_IF(condition)` is true
+  for any pixel, the window pauses and `gpuspy run` writes the frame out.
+
+## Contents
+
+- [A look around](#a-look-around)
+- [Examples](#examples)
+- [Build](#build)
+- [Start](#start)
+- [The window](#the-window)
+- [Without a window](#without-a-window)
+- [The project file](#the-project-file)
+- [Watches](#watches)
+- [Meshes](#meshes)
+- [Inputs](#inputs)
+- [Several passes](#several-passes)
+- [Compute shaders](#compute-shaders)
+
+## A look around
+
+A watch is a picture of one value. Here the vertex shader's `ring`, an `int`,
+is selected: every triangle shows what its first vertex had, and the mouse
+reads the value, and every other watch, at one pixel.
+
+![A watch of an int in the vertex shader shown as the main picture, with the value under the mouse](docs/window-vertex.png)
+
+Watches are grouped by render pass and by shader stage. This project has two
+passes: a compute shader that fills a picture, and a cube that is textured
+with it.
+
+![Two passes in the window: a compute shader drawing a Julia set and the pass that puts it on a cube](docs/window-compute.png)
+
+## Examples
+
+Each is a folder under [`examples/`](examples) with a project file to open:
+`gpuspy view examples/water/water.json`.
+
+| [mesh](examples/mesh) | [pulse](examples/pulse) | [passes](examples/passes) | [inputs](examples/inputs) |
+|:---:|:---:|:---:|:---:|
+| ![mesh](docs/example-mesh.png) | ![pulse](docs/example-pulse.png) | ![passes](docs/example-passes.png) | ![inputs](docs/example-inputs.png) |
+| A lit, textured sphere: the place to start. | An animation with a `CAPTURE_IF`. | Two passes: a scene, then an outline from its colour and depth. | Formulas, hex colours and gradients as inputs. |
+
+| [vertex](examples/vertex) | [compute](examples/compute) | [water](examples/water) |
+|:---:|:---:|:---:|
+| ![vertex](docs/example-vertex.png) | ![compute](docs/example-compute.png) | ![water](docs/example-water.png) |
+| Watches in the vertex shader. | A compute shader whose picture a second pass reads. | Waves on a plane of 300 by 300 segments, with a ripple texture. |
+
 ## Build
 
 Needs the Slang SDK (`SLANG_ROOT`), the Vulkan SDK (`VULKAN_SDK`), CMake and
-Ninja. Everything else, including GLFW and Dear ImGui for the preview window,
-comes with the sources and is compiled in. On Linux the window uses X11
-(XWayland on a Wayland desktop), on macOS Cocoa, with MoltenVK from the Vulkan
-SDK as the Vulkan driver.
+Ninja. Everything else, including GLFW and Dear ImGui for the window, comes
+with the sources and is compiled in. On Linux the window uses X11 (XWayland on
+a Wayland desktop), on macOS Cocoa, with MoltenVK from the Vulkan SDK as the
+Vulkan driver.
 
 ```
 make
@@ -31,32 +91,151 @@ cmake -S . -B build -G Ninja
 cmake --build build
 ```
 
-## Use
+## Start
 
 ```
-gpuspy new     <directory>                     create a starter project there
-gpuspy inspect <shader.slang | project.json>   list a shader's inputs and watches
-gpuspy run     <project.json>                  render and write captures to gpuspy-out/
-gpuspy live    <project.json>                  run again whenever a file changes
-gpuspy view    <project.json>                  preview window with hot reload
-gpuspy check   <project.json>                  compare GPU statistics and pictures with the CPU ones, and time a frame
+gpuspy new waves                 # writes waves/waves.slang and waves/waves.json
+gpuspy view waves/waves.json     # opens the window; edit either file and it reloads
 ```
 
-In the window, the camera, the model and every number given in the project
-file can be dragged in the right panel (Ctrl+click to type), and a right-drag
-on the picture orbits the camera. Edits survive hot reloads but are not written
-to the project file; "Copy as JSON" puts them on the clipboard in its format.
+| Command | What it does |
+|---|---|
+| `gpuspy new <directory>` | Creates a starter project there: a shader and its project file. |
+| `gpuspy inspect <shader.slang \| project.json>` | Lists the inputs a shader needs and the values it watches. |
+| `gpuspy view <project.json>` | Opens the window. |
+| `gpuspy run <project.json>` | Renders the project and writes the captures to `gpuspy-out/`. |
+| `gpuspy live <project.json>` | Like `run`, again whenever a file of the project changes. |
+| `gpuspy check <project.json>` | Compares what the GPU reports with the same computed on the CPU and times a frame. For trying a new GPU or driver. |
 
-A project file names the shader, the mesh it is drawn on (built-in, `.obj`,
-`.gltf` or `.glb`) and where each shader input gets its value. It can also list
-several passes, where a later pass reads the colour or depth of an earlier one.
-A pass can also run a compute shader instead of drawing a mesh.
-See `examples/` for a single shader (`mesh`), an animated one with a capture
-trigger (`pulse`), two passes (`passes`), the kinds of input values (`inputs`),
-watches in the vertex shader (`vertex`), a compute shader (`compute`) and
-water on a plane made to measure (`water`).
+Options: `--out <dir>` for where captures go, `--frames <n>` for `run` and
+`live`, `--device <name>` to pick a Vulkan device by part of its name,
+`--validate` for the Vulkan validation layer, and `--scale <n>` for the size
+of the window's interface.
 
-### Meshes
+## The window
+
+- **Left:** the render passes in the order they run. Each has the picture it
+  draws, then its watches under the shader stage they are in. Passes and
+  stages fold. Click a tile to make it the main picture.
+- **Middle:** the selected picture. The wheel zooms, a left-drag moves, `Fit`
+  (or `F`) shows it whole and `1:1` at one pixel per pixel. A watch has a
+  range that says which values are black and which are white.
+- **Right:** every watch at the pixel under the mouse (click to keep the
+  pixel while the frames play, `Esc` to let go), then the camera, the model
+  and the inputs, then what was loaded and how long a frame takes.
+
+With **Fill** ticked, which it is at first, the final picture is drawn as
+large as the middle of the window instead of at the project's `"size"`, and so
+is every pass that has that size. Passes of another size keep theirs. The
+choice is remembered, and `gpuspy run` always uses the project's size.
+
+The camera, the model and every number or colour given in the project file can
+be changed in the right panel (drag, or Ctrl+click to type), and a right-drag
+on the picture orbits the camera. Edits survive reloads but are not written to
+the project file; `Copy as JSON` puts them on the clipboard in its format.
+
+`Space` plays and pauses, the arrow keys step a frame, `Home` goes back to the
+first, `Ctrl+S` saves a capture of the frame on screen, and `Ctrl +` and
+`Ctrl -` change the size of the interface.
+
+## Without a window
+
+`gpuspy run` renders every frame and writes the last one out with its
+statistics. A frame on which a `CAPTURE_IF` fires is written out too, into a
+folder of its own (`trigger_frame_0051/`).
+
+```
+$ gpuspy run examples/water/water.json
+...
+frame 239 (t=3.983s) -> gpuspy-out
+  line  stage    watch                    type      pixels  min                          max                          mean                         nan/inf
+  103   vertex   height                   float     275783  -0.3089                      0.304                        -0.03016                     0/0
+  104   vertex   pulled sideways          float2    275783  -0.2079 -0.1291              0.1984 0.1255                -0.0383 -0.02291             0/0
+  130   fragment normal                   float3    275783  -0.6441 0.7475 -0.5357       0.6307 1 0.591               0.06414 0.9643 0.06598       0/0
+  135   fragment fresnel                  float     275783  0.0201                       1                            0.1396                       0/0
+  143   fragment glint                    float     275783  0                            0.9995                       0.01154                      0/0
+  146   fragment foam                     float     275783  0                            1                            0.03594                      0/0
+  151   fragment if any(isnan(color))     bool      275783  0                            0                            0                            0/0
+per-frame statistics -> gpuspy-out/timeline.csv
+```
+
+| File | What is in it |
+|---|---|
+| `color.png` | The picture the pass drew (`color.npy` too when it is `rgba32f`). |
+| `watch_<name>.png`, `.npy` | Each watch as a picture and as the exact values. |
+| `capture.json` | Which frame it is, why it was captured, and the statistics of every watch. |
+| `timeline.csv` | The statistics of every watch on every frame. |
+
+With several passes each pass gets a folder of its own. `gpuspy live` does the
+same every time a file changes, which suits an editor on one side and a
+terminal on the other.
+
+## The project file
+
+JSON, with comments allowed. This one is shortened from `examples/water`:
+
+```json
+{
+  "shader": "water.slang",
+  "size": [768, 512],
+  "mesh": { "shape": "plane", "size": [30, 30], "segments": 300, "uvScale": 10 },
+  "camera": { "distance": 10, "yaw": 25, "pitch": 16 },
+  "frames": 240,
+
+  "inputs": {
+    "scene.viewProj": "@viewProj",
+    "scene.time": "@time",
+    "water.waveHeight": 0.16,
+    "water.sunColour": "#fff0cc",
+    "ripples": { "texture": "ripples.png", "srgb": false },
+    "skyRamp": { "gradient": ["#cfe3f4", "#7fb2e3", "#2f6fb8"] }
+  }
+}
+```
+
+| Key | What it sets | Without it |
+|---|---|---|
+| `"shader"` | The `.slang` file, relative to the project file. | Required. |
+| `"size"` | Width and height of the picture. | `[512, 512]` |
+| `"mesh"` | What is drawn, see [Meshes](#meshes). | `"sphere"` |
+| `"camera"` | `target`, `distance`, `yaw`, `pitch`, `fov` (degrees), `near`, `far`. | 3 away, yaw 30, pitch 20, fov 45 |
+| `"model"` | Where the mesh is put, see [Meshes](#meshes). | At the origin, as made. |
+| `"inputs"` | A value for each shader input, see [Inputs](#inputs). | |
+| `"vertex"` | Which mesh attribute a vertex input gets, when its name does not say: `{ "inPos": "position" }`. | Matched by name or semantic. |
+| `"clearColor"` | What the picture starts as. | `[0, 0, 0, 1]` |
+| `"colorFormat"` | `rgba8`, `rgba8_srgb` or `rgba32f`. | `rgba8_srgb` |
+| `"cull"` | `back`, `front` or `none`. | `back` |
+| `"matrixLayout"` | `row` or `column`: how matrices are laid out in the shader's buffers. | `row` |
+| `"frames"`, `"fps"` | How many frames the project has, and how fast they play. | 1 frame, 60 a second |
+| `"passes"` | Several passes instead of one shader, see [Several passes](#several-passes). | |
+
+`gpuspy inspect` on a shader or a project lists the inputs to fill in.
+
+## Watches
+
+`WATCH(x)`, `WATCH_AS("name", x)` and `CAPTURE_IF(condition)` work in the
+fragment shader, in the vertex shader, in a compute shader and in the
+functions they call, on floats, ints, uints and bools and vectors of them.
+
+Every watch is a picture with one value per pixel:
+
+- In the fragment shader, a pixel has the value of the fragment visible there.
+- In the vertex shader, a pixel has what the vertex shader would hand to the
+  fragment shader: a float blended across the triangle, an int, uint or bool
+  as the triangle's first vertex had it. Vertices of triangles that are hidden,
+  culled or outside the picture are not seen, so a `CAPTURE_IF` there does not
+  fire for them. Each watch takes two of the vertex shader's outputs, of which
+  a device has 16 to 32 in all; gpuspy says so when they run out.
+- In a compute shader, a pixel is a cell of the grid the shader runs over (see
+  below) and has the value of the thread whose id has that x and y.
+- In a loop the last pass through it wins, and a watch in a branch has a value
+  only where the branch ran.
+
+`gpuspy inspect` lists the watches of a shader with the stage each is in. The
+window groups them by render pass and by stage, and the table `gpuspy run`
+prints has a `stage` column.
+
+## Meshes
 
 `"mesh"` says what a pass draws: a built-in shape by name, a `.obj`, `.gltf` or
 `.glb` file, or a shape with what to make it of:
@@ -93,69 +272,10 @@ matrix: `"scale"`, then `"rotate": [x, y, z]` in degrees, then `"rotateY"` and
 `"position": [x, y, z]`. A mesh file is first centred and scaled to the size
 of the default shapes unless the model says `"fit": false`.
 
-Textures are inputs like any other, see below. Changing the mesh in the
-project file reloads it in the window; it cannot be edited there.
+Textures are inputs like any other, see [Inputs](#inputs). Changing the mesh in
+the project file reloads it in the window; it cannot be edited there.
 
-### Watches
-
-`WATCH(x)`, `WATCH_AS("name", x)` and `CAPTURE_IF(condition)` work in the
-fragment shader, in the vertex shader, in a compute shader and in the
-functions they call, on floats, ints, uints and bools and vectors of them.
-
-Every watch is a picture with one value per pixel:
-
-- In the fragment shader, a pixel has the value of the fragment visible there.
-- In the vertex shader, a pixel has what the vertex shader would hand to the
-  fragment shader: a float blended across the triangle, an int, uint or bool
-  as the triangle's first vertex had it. Vertices of triangles that are hidden,
-  culled or outside the picture are not seen, so a `CAPTURE_IF` there does not
-  fire for them. Each watch takes two of the vertex shader's outputs, of which
-  a device has 16 to 32 in all; gpuspy says so when they run out.
-- In a compute shader, a pixel is a cell of the grid the shader runs over (see
-  below) and has the value of the thread whose id has that x and y.
-- In a loop the last pass through it wins, and a watch in a branch has a value
-  only where the branch ran.
-
-`gpuspy inspect` lists the watches of a shader and marks those in the vertex
-shader.
-
-### Compute shaders
-
-A pass whose shader has a `[shader("compute")]` entry point, and no vertex or
-fragment one, runs that instead of drawing a mesh:
-
-```slang
-struct Params { float2 resolution; };
-ConstantBuffer<Params> params;   // "params.resolution": "@resolution"
-RWTexture2D<float4> result;      // the pass's picture
-
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void computeMain(uint3 id : SV_DispatchThreadID)
-{
-    float2 uv = (float2(id.xy) + 0.5) / params.resolution;
-    WATCH(uv);
-    result[id.xy] = float4(uv, 0, 1);
-}
-```
-
-- The shader runs one thread for every cell of the pass's `"size"`, in as many
-  whole groups as that takes: `id.xy` is the cell. With a size that is no
-  multiple of the group size, the last groups reach past the edge; return
-  early there, as `examples/compute` does. Their watches are dropped anyway.
-- The `RWTexture2D` of floats the shader declares is the pass's picture. It
-  starts every frame as the `"clearColor"`, and later passes read it as
-  `"<pass>.color"`. It is `rgba32f` unless the project says
-  `"colorFormat": "rgba8"` or the shader gives it a `[format("rgba8")]`. A
-  pass has one such image, and no depth.
-- Values, textures and samplers get their inputs like in any other shader
-  (sample textures with `SampleLevel`; plain `Sample` is only valid in a
-  fragment shader). `"mesh"`, `"camera"`, `"model"` and `"cull"` mean nothing
-  to it.
-- Nothing is kept from one frame to the next: every frame starts from the
-  inputs alone, like everywhere in gpuspy.
-
-### Inputs
+## Inputs
 
 Each entry under `"inputs"` in the project file gives one shader input its
 value. `gpuspy inspect` lists the inputs a shader has.
@@ -191,3 +311,61 @@ the way the `SamplerState` it is sampled with does, so set it there.
 
 In the window, numbers and colours can be edited; formulas and computed values
 are shown as they reach the shader.
+
+## Several passes
+
+A project can list passes, which run in order, each with a shader, a mesh and
+a picture of its own. A later pass reads what an earlier one drew by naming it
+as a texture input (shortened from `examples/passes`):
+
+```json
+{
+  "size": [512, 512],
+  "camera": { "distance": 4.5, "yaw": 35, "pitch": 25 },
+  "passes": [
+    { "name": "scene", "shader": "scene.slang", "mesh": "cube",
+      "inputs": { "camera.viewProj": "@viewProj", "camera.model": "@model" } },
+    { "name": "outline", "shader": "outline.slang", "mesh": "fullscreen",
+      "inputs": { "sceneColor": "scene.color", "sceneDepth": "scene.depth" } }
+  ]
+}
+```
+
+Settings outside `"passes"` apply to every pass unless it has its own. A pass
+can ask for another pass's built-in values: `"@scene.viewProj"`.
+
+## Compute shaders
+
+A pass whose shader has a `[shader("compute")]` entry point, and no vertex or
+fragment one, runs that instead of drawing a mesh:
+
+```slang
+struct Params { float2 resolution; };
+ConstantBuffer<Params> params;   // "params.resolution": "@resolution"
+RWTexture2D<float4> result;      // the pass's picture
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void computeMain(uint3 id : SV_DispatchThreadID)
+{
+    float2 uv = (float2(id.xy) + 0.5) / params.resolution;
+    WATCH(uv);
+    result[id.xy] = float4(uv, 0, 1);
+}
+```
+
+- The shader runs one thread for every cell of the pass's `"size"`, in as many
+  whole groups as that takes: `id.xy` is the cell. With a size that is no
+  multiple of the group size, the last groups reach past the edge; return
+  early there, as `examples/compute` does. Their watches are dropped anyway.
+- The `RWTexture2D` of floats the shader declares is the pass's picture. It
+  starts every frame as the `"clearColor"`, and later passes read it as
+  `"<pass>.color"`. It is `rgba32f` unless the project says
+  `"colorFormat": "rgba8"` or the shader gives it a `[format("rgba8")]`. A
+  pass has one such image, and no depth.
+- Values, textures and samplers get their inputs like in any other shader
+  (sample textures with `SampleLevel`; plain `Sample` is only valid in a
+  fragment shader). `"mesh"`, `"camera"`, `"model"` and `"cull"` mean nothing
+  to it.
+- Nothing is kept from one frame to the next: every frame starts from the
+  inputs alone, like everywhere in gpuspy.
