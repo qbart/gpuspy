@@ -149,6 +149,12 @@ struct ShaderProgram {
     uint32_t colorOutputCount = 0;
     uint32_t varyingLocations = 0; // locations the carrier stage outputs to, those that
                                    // carry its watches included
+    // The mesh can be drawn where a watch puts it (a shape): the carrier is a
+    // vertex or a domain shader whose SV_Position gpuspy found.
+    bool shapes = false;
+    // The number the carrier has for a watch that can be a shape, -1 if it
+    // cannot: not watched in the carrier, or a CAPTURE_IF.
+    int shapeSlot(size_t watch) const;
     bool columnMajor = false;
     std::vector<std::string> dependencies; // every source file the shader was built from
     std::string warnings;                  // compiler output of a successful build, if any

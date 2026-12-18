@@ -1,8 +1,11 @@
 // A box taken from the mesh to the screen one transform at a time; see
 // transforms.slang for the watches.
 //   gpuspy view examples/transforms/transforms.json
+// In the window, Shape draws the box as it is after any of the steps.
 {
   "shader": "transforms.slang",
+  // The same for `gpuspy run`: the box where this watch puts it.
+  // "shape": "2 scaled",
   "size": [512, 512],
   "mesh": "cube",
   "clearColor": [0.02, 0.02, 0.03, 1],

@@ -101,6 +101,12 @@ struct SessionPass {
     std::unique_ptr<Renderer> renderer;
     std::vector<UniformSource> sources;
     std::map<std::string, std::string> textureNames;
+    // The watch whose value the mesh is drawn at, as a place in the program's
+    // list; -1 where the shader puts it. Changed with Session::setShape().
+    int shape = -1;
+    // Set by a frame that showed the shape's watch not to be a position, in
+    // which case the mesh was drawn where the shader puts it after all.
+    std::string shapeProblem;
     // The frame rendered last.
     Frame frame;
     std::vector<WatchStats> stats;
@@ -145,6 +151,15 @@ public:
     std::vector<std::string> describeTiming(const RenderTiming& timing) const;
 
     FrameTime timeOf(uint32_t frame) const;
+
+    // The watches of a pass the mesh can be drawn at: positions watched in
+    // its vertex or its domain shader. A watch the last frame showed to be
+    // something else than a float2, float3 or float4 is left out.
+    std::vector<std::string> shapesOf(size_t pass) const;
+    // Draws the mesh of a pass where the watch of that name puts it, from the
+    // next frame on; "" for where the shader does. Throws std::runtime_error
+    // saying why if the watch cannot be a shape.
+    void setShape(size_t pass, const std::string& watch);
 
     // Renders every pass for one frame and fills in each pass's frame, stats
     // and info. Any frame can be rendered at any time; a frame depends only on

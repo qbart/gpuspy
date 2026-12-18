@@ -418,6 +418,10 @@ int run(Host& host, const std::string& projectPath, const RunOptions& options,
     for (uint32_t i = 0; i < project.frames; i++) {
         const FrameTime time = session.timeOf(i);
         const std::string firedBy = session.render(i);
+        for (auto& state : session.passes)
+            if (!state.shapeProblem.empty())
+                throw std::runtime_error((project.hasPassList ? "pass \"" + state.pass->name + "\": " : "") +
+                                         "\"shape\": " + state.shapeProblem);
         bool haveEveryPixel = !onDemand;
         auto fetchEveryPixel = [&] {
             if (!haveEveryPixel) session.readAll();

@@ -404,6 +404,9 @@ struct Signature {
     std::string arguments;  // "input, id"
     std::string result;     // "VertexOutput", or "void"
     std::string semantic;   // of the result, with " : " in front; empty if none
+    // Where SV_Position is once the function has been called with its result
+    // in `gpuspy_result`: "gpuspy_result.position". Empty if it was not found.
+    std::string position;
 };
 
 std::string semanticOf(slang::VariableLayoutReflection* var) {
@@ -411,6 +414,24 @@ std::string semanticOf(slang::VariableLayoutReflection* var) {
     if (!name || !*name) return {};
     const size_t index = var->getSemanticIndex();
     return std::string(" : ") + name + (index ? std::to_string(index) : "");
+}
+
+// The part of an output that is SV_Position, written as it is reached from
+// `path`; empty if there is none in it.
+std::string positionIn(slang::VariableLayoutReflection* var, const std::string& path) {
+    if (!var) return {};
+    std::string semantic = var->getSemanticName() ? var->getSemanticName() : "";
+    for (char& c : semantic) c = (char)toupper((unsigned char)c);
+    if (semantic == "SV_POSITION") return path;
+    auto* type = var->getTypeLayout();
+    if (!type || type->getKind() != slang::TypeReflection::Kind::Struct) return {};
+    for (unsigned i = 0; i < type->getFieldCount(); i++) {
+        auto* field = type->getFieldByIndex(i);
+        if (!field->getName()) continue;
+        const std::string found = positionIn(field, path + "." + field->getName());
+        if (!found.empty()) return found;
+    }
+    return {};
 }
 
 Signature signatureOf(slang::EntryPointReflection* entry, const std::string& path) {
@@ -425,6 +446,7 @@ Signature signatureOf(slang::EntryPointReflection* entry, const std::string& pat
     out.result = fullName(function->getReturnType());
     if (out.result.empty()) throw fail("its result has no type name");
     out.semantic = semanticOf(entry->getResultVarLayout());
+    out.position = positionIn(entry->getResultVarLayout(), "gpuspy_result");
     for (unsigned i = 0; i < entry->getParameterCount(); i++) {
         auto* layout = entry->getParameterByIndex(i);
         auto* variable = layout->getVariable();
@@ -435,6 +457,7 @@ Signature signatureOf(slang::EntryPointReflection* entry, const std::string& pat
                               : variable->findModifier(slang::Modifier::Out)   ? "out "
                                                                                : "";
         out.parameters += direction + type + " " + name + semanticOf(layout) + ", ";
+        if (*direction && out.position.empty()) out.position = positionIn(layout, name);
         out.arguments += std::string(i ? ", " : "") + name;
     }
     return out;
@@ -532,8 +555,11 @@ std::string carrierWrapper(const Signature& vertex, const std::string& attribute
     if (!vertexVoid) out += "out " + vertex.result + " gpuspy_result" + vertex.semantic + ", ";
     out += at + "out GpuspyVaryings gpuspy_out)\n{\n    gpuspyVertexBegin();\n    ";
     if (!vertexVoid) out += "gpuspy_result = ";
-    out += vertex.name + "(" + vertex.arguments + ");\n    gpuspy_out = gpuspy_varyings;\n}\n\n";
-    return out;
+    out += vertex.name + "(" + vertex.arguments + ");\n    gpuspy_out = gpuspy_varyings;\n";
+    // A shape: see gpuspyShapePosition in gpuspy.slang.
+    if (!vertex.position.empty())
+        out += "    " + vertex.position + " = gpuspyShapePosition(" + vertex.position + ");\n";
+    return out + "}\n\n";
 }
 
 // The same around a geometry shader, whose outputs are what it appends to
@@ -941,6 +967,13 @@ uint32_t ShaderProgram::hitGroup(const std::string& closest, const std::string& 
     return c * (anys + 1) + a;
 }
 
+int ShaderProgram::shapeSlot(size_t watch) const {
+    if (!shapes || watch >= watches.size() || !watches[watch].carried || watches[watch].trigger) return -1;
+    int slot = 0;
+    for (size_t i = 0; i < watch; i++) slot += watches[i].carried;
+    return slot;
+}
+
 std::string Watch::stage() const {
     std::string out;
     for (uint32_t i = 0; i < (uint32_t)Stage::Count; i++)
@@ -1139,11 +1172,14 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
             } else {
                 if (geometry)
                     wrappers = geometryWrapper(carrier, path, out.geometryInput, out.geometryVertices, geometryInvocations);
-                else
-                    wrappers = carrierWrapper(signatureOf(carrier, path),
+                else {
+                    const Signature signature = signatureOf(carrier, path);
+                    out.shapes = !signature.position.empty();
+                    wrappers = carrierWrapper(signature,
                                               tessellated ? "[shader(\"domain\")]\n[domain(\"" + out.patchDomain + "\")]"
                                                           : "[shader(\"vertex\")]",
                                               tessellated ? kDomainWrapper : kVertexWrapper, wrapperLocation);
+                }
                 wrappers = kWrapperBanner + wrappers + fragmentWrapper(fragment, wrapperLocation);
             }
             // The entry points of the real build: the shader's own for the

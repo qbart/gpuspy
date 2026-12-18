@@ -494,6 +494,10 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                     say("note    the %s shader has no RWTexture2D to write to, so the pass's picture "
                         "stays the clear colour", program.traced() ? "ray generation" : "compute");
             }
+            if (!pass.shapeWatch.empty()) {
+                setShape(index, pass.shapeWatch);
+                say("shape   the mesh is drawn where the watch '%s' puts it", pass.shapeWatch.c_str());
+            }
             size_t carried = 0;
             for (auto& watch : program.watches) carried += watch.carried;
             if (carried && program.carrier == Stage::Mesh)
@@ -584,6 +588,49 @@ std::vector<std::string> Session::describeTiming(const RenderTiming& t) const {
     return lines;
 }
 
+std::vector<std::string> Session::shapesOf(size_t pass) const {
+    std::vector<std::string> out;
+    const SessionPass& state = passes[pass];
+    const ShaderProgram& program = state.renderer->program();
+    for (size_t i = 0; i < program.watches.size(); i++) {
+        if (program.shapeSlot(i) < 0) continue;
+        if (i < state.frame.watches.size()) {
+            const WatchResult& seen = state.frame.watches[i];
+            if (seen.kind != WatchKind::None && (seen.kind != WatchKind::Float || seen.components < 2)) continue;
+        }
+        out.push_back(program.watches[i].name);
+    }
+    return out;
+}
+
+void Session::setShape(size_t pass, const std::string& watch) {
+    SessionPass& state = passes[pass];
+    state.shape = -1;
+    if (watch.empty()) return;
+    const ShaderProgram& program = state.renderer->program();
+    const std::string asked = "\"shape\": \"" + watch + "\"";
+    std::string can;
+    for (size_t i = 0; i < program.watches.size(); i++)
+        if (program.shapeSlot(i) >= 0) can += (can.empty() ? "'" : ", '") + program.watches[i].name + "'";
+    for (size_t i = 0; i < program.watches.size() && state.shape < 0; i++)
+        if (program.watches[i].name == watch && program.shapeSlot(i) >= 0) state.shape = (int)i;
+    if (state.shape >= 0) return;
+    for (auto& known : program.watches) {
+        if (known.name != watch) continue;
+        if (known.trigger) throw std::runtime_error(asked + " is a CAPTURE_IF, not a position");
+        if (program.grid() || !known.carried)
+            throw std::runtime_error(asked + " is watched in the " + known.stage() + " shader; a shape is a position "
+                                     "watched in the vertex shader, or in the domain shader when there is one" +
+                                     (can.empty() ? "" : " (here: " + can + ")"));
+        throw std::runtime_error(asked + ": gpuspy can draw the mesh where a watch puts it for a vertex or a domain "
+                                 "shader that returns its SV_Position, not for a " + stageName(program.carrier) +
+                                 " shader");
+    }
+    throw std::runtime_error(asked + ": the shader has no watch of that name" +
+                             (can.empty() ? "" : "; the " + std::string(stageName(program.carrier)) +
+                                                     " shader watches " + can));
+}
+
 FrameTime Session::timeOf(uint32_t frame) const {
     return {frame, (float)frame / project.fps, 1.0f / project.fps};
 }
@@ -609,6 +656,18 @@ std::string Session::render(uint32_t frame, const std::function<void(VkCommandBu
             std::vector<double> values = source.values(time, *state.pass);
             state.renderer->setUniform(source.path, values);
             state.info.uniforms[source.path] = values;
+        }
+        if (state.renderer->program().shapes) {
+            // A shape is seen with the pass's own camera.
+            float rows[16] = {};
+            int slot = -1;
+            if (state.shape >= 0) {
+                slot = state.renderer->program().shapeSlot((size_t)state.shape);
+                const std::vector<double> viewProj = viewProjOf(state.pass->shapeCamera, state.pass->render.width,
+                                                                state.pass->render.height);
+                for (size_t i = 0; i < 16 && i < viewProj.size(); i++) rows[i] = (float)viewProj[i];
+            }
+            state.renderer->setShape(slot, rows);
         }
         for (auto& rays : state.rays) {
             std::vector<Mat4> places;
@@ -653,6 +712,13 @@ std::string Session::render(uint32_t frame, const std::function<void(VkCommandBu
             state.frame.width = state.pass->render.width;
             state.frame.height = state.pass->render.height;
             state.stats = inspector_->readStats(p, state.frame.watches);
+        }
+        state.shapeProblem.clear();
+        if (state.shape >= 0 && (size_t)state.shape < state.frame.watches.size()) {
+            const WatchResult& seen = state.frame.watches[(size_t)state.shape];
+            if (seen.kind != WatchKind::None && (seen.kind != WatchKind::Float || seen.components < 2))
+                state.shapeProblem = "the watch '" + seen.watch.name + "' is not a position: a shape needs a "
+                                     "float2, float3 or float4";
         }
         for (size_t i = 0; i < state.frame.watches.size(); i++) {
             const Watch& watch = state.frame.watches[i].watch;

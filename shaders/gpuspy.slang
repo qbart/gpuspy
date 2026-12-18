@@ -63,6 +63,9 @@ struct GpuspyParams
 {
     uint enabled;       // 0 during the depth pre-pass
     uint layerCount;
+    uint shape;         // 1 + the number of the vertex stage's watch the mesh is drawn at; 0: where the shader puts it
+    uint unused;
+    float4 shapeRows[4]; // the camera a shape is seen with, row by row
 };
 
 [[vk::binding(0, GPUSPY_SET)]] ConstantBuffer<GpuspyParams> gpuspy_params;
@@ -170,6 +173,27 @@ void gpuspyStoreVaryings(GpuspyVaryings v)
         bool blend = (meta >> 8) == kGpuspyFloat;
         gpuspyStoreLayer(gpuspyVertexLayerOf(s), meta, blend ? v.blended[s] : v.first[s]);
     }
+}
+
+// A shape: the mesh drawn where one of these watches puts each vertex rather
+// than where the shader does, seen with the pass's camera. The host's entry
+// point passes the shader's position through this. A float4 is divided by its
+// w, a float2 lies flat at z = 0; a vertex the watch did not run for is left
+// out, with its triangles.
+float4 gpuspyShapePosition(float4 position)
+{
+    uint shape = gpuspy_params.shape;
+    if (shape == 0 || shape > GPUSPY_VERTEX_WATCHES) return position;
+    uint slot = shape - 1;
+    uint meta = gpuspy_varyings.meta[slot / 4][slot % 4];
+    uint components = meta & 0xff;
+    if (meta == 0) return float4(asfloat(0x7fc00000u));
+    if ((meta >> 8) != kGpuspyFloat || components < 2) return position;
+    float4 value = gpuspy_varyings.blended[slot];
+    float4 point = float4(value.xy, components > 2 ? value.z : 0.0, 1.0);
+    if (components == 4) point.xyz /= value.w;
+    return float4(dot(gpuspy_params.shapeRows[0], point), dot(gpuspy_params.shapeRows[1], point),
+                  dot(gpuspy_params.shapeRows[2], point), dot(gpuspy_params.shapeRows[3], point));
 }
 
 #ifdef GPUSPY_GEOMETRY_STREAMS

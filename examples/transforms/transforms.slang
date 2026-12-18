@@ -1,6 +1,10 @@
 // A vertex on its way from the mesh to the screen, one transform at a time.
-// The position is watched after every step, so the pixel under the mouse
-// shows where that point of the box was in each space.
+// The position is watched after every step:
+//   - Shape, above the picture, draws the box where one of those watches puts
+//     it: the cube the mesh is, the box it is scaled to, that box turned, and
+//     so on. A right-drag looks around it.
+//   - the pixel under the mouse shows where that point of the box is after
+//     each step, whichever shape is drawn.
 //   gpuspy view examples/transforms/transforms.json
 
 struct Object

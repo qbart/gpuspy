@@ -145,6 +145,11 @@ public:
     // frame on. False, and nothing changes, on a device that cannot, and for
     // a compute shader, which draws no triangles.
     bool setWireframe(bool on);
+    // Draws the mesh where a watch of the carrier puts each vertex, seen with
+    // the camera whose 16 numbers `rows` has, from the next frame on. `slot`
+    // is ShaderProgram::shapeSlot() of the watch; -1 goes back to where the
+    // shader puts the mesh.
+    void setShape(int slot, const float* rows);
     bool wireframe() const { return wireframe_; }
 
     // As asked for, except for the colour format of a compute shader's target.

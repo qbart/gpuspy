@@ -506,6 +506,9 @@ private:
     // Wireframe: -1 as the project file says, else 0 or 1 for every pass that
     // draws a mesh other than the fullscreen triangle.
     int wire_ = -1;
+    // Shapes chosen here, by the name of the pass: the watch its mesh is
+    // drawn at, "" for where the shader puts it whatever the file says.
+    std::map<std::string, std::string> shapes_;
     bool fit_ = true;
     float zoom_ = 1;      // window pixels per image pixel
     ImVec2 centre_{0, 0}; // image position shown in the middle of the canvas
@@ -948,6 +951,23 @@ void Viewer::reload(const std::vector<std::string>& changed) {
         }
     }
 
+    // A shape chosen here stays for as long as its watch does, seen from
+    // where it was seen.
+    for (size_t i = 0; i < fresh->passes.size(); i++) {
+        Pass& pass = fresh->project.passes[i];
+        auto chosen = shapes_.find(pass.name);
+        if (chosen == shapes_.end()) continue;
+        try {
+            fresh->setShape(i, chosen->second);
+        } catch (const std::exception&) {
+            fresh->setShape(i, pass.shapeWatch);
+            shapes_.erase(chosen);
+            continue;
+        }
+        const Pass* before = session_ ? session_->project.findPass(pass.name) : nullptr;
+        if (before) pass.shapeCamera = before->shapeCamera;
+    }
+
     destroyTiles();
     vkDeviceWaitIdle(gpu_->device);
     session_ = std::move(fresh);
@@ -984,6 +1004,9 @@ void Viewer::renderFrame() {
         };
     try {
         firedBy = session_->render(frame_, more);
+        for (auto& pass : session_->passes)
+            if (!pass.shapeProblem.empty() && !statusIsError_)
+                status_ = pass.shapeProblem + "; the mesh is drawn where the shader puts it";
     } catch (const std::exception& e) {
         error_ = std::string("error while rendering: ") + e.what();
         fprintf(stderr, "%s\n", error_.c_str());
@@ -1314,11 +1337,15 @@ void Viewer::canvas(Tile& tile, ImVec2 size) {
     const bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
 
     // The right button turns the camera the picture was drawn with; the wheel
-    // moves it closer or further while the button is held.
-    const int cameraPass = cameraPassFor(tile.pass);
+    // moves it closer or further while the button is held. A shape has a
+    // camera of its own, so that looking around it does not change what the
+    // shader is given.
+    const bool shaped = session_->passes[tile.pass].shape >= 0;
+    const int cameraPass = shaped ? (int)tile.pass : cameraPassFor(tile.pass);
     const bool orbiting = active && cameraPass >= 0 && ImGui::IsMouseDown(ImGuiMouseButton_Right);
     if (orbiting) {
-        Camera& camera = session_->project.passes[cameraPass].camera;
+        Pass& seen = session_->project.passes[cameraPass];
+        Camera& camera = shaped ? seen.shapeCamera : seen.camera;
         if (io.MouseDelta.x != 0 || io.MouseDelta.y != 0) {
             camera.yaw -= io.MouseDelta.x * 0.4f;
             camera.pitch = std::clamp(camera.pitch + io.MouseDelta.y * 0.4f, -89.0f, 89.0f);
@@ -1448,6 +1475,36 @@ void Viewer::centre() {
         }
         ImGui::SetItemTooltip("W\nDraw the edges of the triangles instead of filling them, in every pass\n"
                               "that draws a mesh. The project file can say \"wireframe\": true for a pass.");
+        const std::vector<std::string> shapes = session_->shapesOf((size_t)tile->pass);
+        if (!shapes.empty() || pass.shape >= 0) {
+            const std::string current =
+                pass.shape >= 0 ? pass.renderer->program().watches[(size_t)pass.shape].name : std::string();
+            auto choose = [&](const std::string& name) {
+                Pass& chosen = session_->project.passes[(size_t)tile->pass];
+                try {
+                    session_->setShape((size_t)tile->pass, name);
+                } catch (const std::exception& e) {
+                    status_ = e.what();
+                    statusIsError_ = true;
+                    return;
+                }
+                shapes_[chosen.name] = name;
+                chosen.shapeCamera = chosen.camera;
+                needRender_ = true;
+            };
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(190 * scale_);
+            if (ImGui::BeginCombo("##shape", current.empty() ? "Shape: as drawn" : ("Shape: " + current).c_str())) {
+                if (ImGui::Selectable("as drawn", current.empty())) choose("");
+                for (auto& name : shapes)
+                    if (ImGui::Selectable(name.c_str(), name == current)) choose(name);
+                ImGui::EndCombo();
+            }
+            ImGui::SetItemTooltip("Draw the mesh where a watch of the vertex shader puts it instead of where the\n"
+                                  "shader does: the shape the mesh has at that point of the shader. A float4 is\n"
+                                  "divided by its w. Right-drag looks around the shape without moving the\n"
+                                  "camera the shader is given. The project file can say \"shape\": \"<watch>\".");
+        }
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("%.0f%%", zoom_ * 100);
@@ -1657,7 +1714,10 @@ void Viewer::inputsPanel(size_t passIndex) {
             changed |= ImGui::DragFloat3("##target", c.target, 0.01f, 0, 0, "%.3f");
             ImGui::EndTable();
         }
-        ImGui::TextDisabled("Right-drag the picture to orbit;\nwheel while dragging for distance.");
+        if (session_->passes[passIndex].shape >= 0)
+            ImGui::TextDisabled("Right-drag looks around the shape\nand leaves this camera where it is.");
+        else
+            ImGui::TextDisabled("Right-drag the picture to orbit;\nwheel while dragging for distance.");
         ImGui::SeparatorText(own ? "Model" : ("Model of " + pass.name).c_str());
         if (beginRows("model")) {
             Model& m = pass.model;

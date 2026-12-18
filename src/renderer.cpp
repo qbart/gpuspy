@@ -15,6 +15,9 @@ const VkFormat kMetaFormat = VK_FORMAT_R32_UINT;
 struct SpyParams {
     uint32_t enabled;
     uint32_t layerCount;
+    uint32_t shape;
+    uint32_t unused;
+    float shapeRows[16];
 };
 
 VkShaderModule createModule(Gpu& gpu, const std::vector<uint32_t>& code) {
@@ -253,7 +256,7 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
                                           VK_IMAGE_ASPECT_COLOR_BIT, true);
             spyEnabled_ = gpu_.createBuffer(sizeof(SpyParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
             spyDisabled_ = gpu_.createBuffer(sizeof(SpyParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-            SpyParams on{1, layers}, off{0, layers};
+            SpyParams on{1, layers, 0, 0, {}}, off{0, layers, 0, 0, {}};
             memcpy(spyEnabled_.mapped, &on, sizeof on);
             memcpy(spyDisabled_.mapped, &off, sizeof off);
         }
@@ -572,6 +575,16 @@ void Renderer::createPipelines(bool lines) {
         main = createPipeline(fragmentEarlyModule_, VK_COMPARE_OP_EQUAL, false, true, lines);
     } else {
         main = createPipeline(fragmentModule_, VK_COMPARE_OP_LESS, true, true, lines);
+    }
+}
+
+void Renderer::setShape(int slot, const float* rows) {
+    if (!spyEnabled_.mapped) return;
+    // Both passes over the mesh have to put it in the same place.
+    for (Buffer* buffer : {&spyEnabled_, &spyDisabled_}) {
+        SpyParams* params = (SpyParams*)buffer->mapped;
+        params->shape = slot < 0 ? 0 : (uint32_t)slot + 1;
+        if (slot >= 0) memcpy(params->shapeRows, rows, sizeof params->shapeRows);
     }
 }
 

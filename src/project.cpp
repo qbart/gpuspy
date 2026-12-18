@@ -118,11 +118,19 @@ void append(std::vector<double>& out, const Mat4& m) {
 
 const float kDegrees = 3.14159265358979f / 180.0f;
 
-Vec3 cameraPosition(const Pass& p) {
-    float yaw = p.camera.yaw * kDegrees, pitch = p.camera.pitch * kDegrees;
-    Vec3 target{p.camera.target[0], p.camera.target[1], p.camera.target[2]};
+Vec3 cameraPosition(const Camera& camera) {
+    float yaw = camera.yaw * kDegrees, pitch = camera.pitch * kDegrees;
+    Vec3 target{camera.target[0], camera.target[1], camera.target[2]};
     Vec3 offset{std::cos(pitch) * std::sin(yaw), std::sin(pitch), std::cos(pitch) * std::cos(yaw)};
-    return target + offset * p.camera.distance;
+    return target + offset * camera.distance;
+}
+
+Mat4 viewOf(const Camera& camera) {
+    return lookAt(cameraPosition(camera), {camera.target[0], camera.target[1], camera.target[2]}, {0, 1, 0});
+}
+
+Mat4 projOf(const Camera& camera, uint32_t width, uint32_t height) {
+    return perspective(camera.fov * kDegrees, (float)width / (float)height, camera.nearPlane, camera.farPlane);
 }
 
 
@@ -254,6 +262,7 @@ void readPass(Object& o, Pass& p, const std::string& directory, const std::strin
     if (layout == "row" || layout == "column") p.columnMajor = layout == "column";
     else if (!layout.empty()) o.fail("matrixLayout", "must be row or column");
     o.numbers("clearColor", p.render.clearColor);
+    o.text("shape", p.shapeWatch);
     if (auto* wireframe = o.get("wireframe")) {
         if (!wireframe->is_boolean()) o.fail("wireframe", "must be true or false");
         p.render.wireframe = wireframe->get<bool>();
@@ -294,6 +303,7 @@ void readPass(Object& o, Pass& p, const std::string& directory, const std::strin
         c.number("far", p.camera.farPlane);
         c.finish();
     }
+    p.shapeCamera = p.camera;
     readModel(o, p, where);
 
     if (auto* vertex = o.get("vertex")) {
@@ -478,13 +488,12 @@ std::vector<double> builtinValue(const Pass& p, const FrameTime& t, const std::s
         return {(double)buildMeshlets(loadPassMesh(p), p.meshletVertices ? p.meshletVertices : 64,
                                       p.meshletTriangles ? p.meshletTriangles : 124).count()};
 
-    Vec3 eye = cameraPosition(p);
+    Vec3 eye = cameraPosition(p.camera);
     if (name == "cameraPosition") return {eye.x, eye.y, eye.z};
 
     Mat4 model = modelMatrix(p, t);
-    Mat4 view = lookAt(eye, {p.camera.target[0], p.camera.target[1], p.camera.target[2]}, {0, 1, 0});
-    Mat4 proj = perspective(p.camera.fov * kDegrees, (float)p.render.width / (float)p.render.height,
-                            p.camera.nearPlane, p.camera.farPlane);
+    Mat4 view = viewOf(p.camera);
+    Mat4 proj = projOf(p.camera, p.render.width, p.render.height);
     std::vector<double> out;
     if (name == "model") append(out, model);
     else if (name == "view") append(out, view);
@@ -497,6 +506,12 @@ std::vector<double> builtinValue(const Pass& p, const FrameTime& t, const std::s
         for (auto& n : builtinNames()) known += (known.empty() ? "@" : ", @") + n;
         throw std::runtime_error("unknown built-in value '@" + name + "' (available: " + known + ")");
     }
+    return out;
+}
+
+std::vector<double> viewProjOf(const Camera& camera, uint32_t width, uint32_t height) {
+    std::vector<double> out;
+    append(out, projOf(camera, width, height) * viewOf(camera));
     return out;
 }
 

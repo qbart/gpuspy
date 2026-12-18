@@ -104,8 +104,12 @@ struct Pass : Placed {
     uint32_t meshletVertices = 0;    // the most a meshlet of the mesh holds; 0: what the pass's mesh
     uint32_t meshletTriangles = 0;   // shader hands on at a time, or 64 and 124 without one
     uint32_t meshGroups = 0;         // groups a mesh shader pass starts; 0: enough for every meshlet
+    std::string shapeWatch;          // the watch whose value the mesh is drawn at; empty: where the shader puts it
     RenderSettings render;
     Camera camera;
+    // What a shape is seen with: the pass's camera until the window turns it,
+    // which leaves the camera the shader is given where it is.
+    Camera shapeCamera;
     std::vector<InputBinding> inputs;
 };
 
@@ -128,6 +132,10 @@ struct FrameTime {
 
 // Throws std::runtime_error with a message naming the file and the problem.
 Project loadProject(const std::string& path);
+
+// What a camera sees of a picture that is `width` by `height`: its projection
+// times its view matrix, row by row.
+std::vector<double> viewProjOf(const Camera& camera, uint32_t width, uint32_t height);
 
 // Names accepted after '@' in an input binding.
 const std::vector<std::string>& builtinNames();
