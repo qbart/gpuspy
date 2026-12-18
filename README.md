@@ -225,7 +225,8 @@ the project file; `Copy as JSON` puts them on the clipboard in its format.
 
 `Space` plays and pauses, the arrow keys step a frame, `Home` goes back to the
 first, `Ctrl+S` saves a capture of the frame on screen, `Ctrl +` and
-`Ctrl -` change the size of the interface, and `Ctrl+Q` quits.
+`Ctrl -` change the size of the interface, `Ctrl 0` sets it back to the
+desktop's, and `Ctrl+Q` quits.
 
 ## Without a window
 
