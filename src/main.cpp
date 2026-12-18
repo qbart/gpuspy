@@ -720,7 +720,7 @@ int live(Host& host, const std::string& projectPath, const RunOptions& options) 
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
     if (!args.empty() && (args[0] == "--version" || args[0] == "version")) {
-        printf("gpuspy %s\n", version());
+        printf("gpuspy %s, with Slang %s\n", version(), slangVersion().c_str());
         return 0;
     }
     if (args.empty() || args[0] == "--help" || args[0] == "-h") {

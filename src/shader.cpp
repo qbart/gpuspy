@@ -66,6 +66,11 @@ struct Compiler::Impl {
     ComPtr<slang::IGlobalSession> global;
 };
 
+std::string slangVersion() {
+    const char* tag = spGetBuildTagString();
+    return tag && *tag ? tag : "of an unknown version";
+}
+
 Compiler::Compiler() : impl_(new Impl) {
     if (SLANG_FAILED(slang::createGlobalSession(impl_->global.writeRef()))) {
         delete impl_;
@@ -532,6 +537,28 @@ struct Interface {
                fragmentOut == o.fragmentOut;
     }
 };
+
+// "0 1 2", or "none".
+std::string locationList(const std::vector<uint32_t>& locations) {
+    std::string out;
+    for (uint32_t location : locations) out += (out.empty() ? "" : " ") + std::to_string(location);
+    return out.empty() ? "none" : out;
+}
+
+// What of `now` is not where `before` has it, for the message that says so:
+// " The geometry shader's outputs were at locations 0 1 and are now at 0 2."
+std::string movedIn(const Interface& before, const Interface& now, const std::string& carrier) {
+    std::string out;
+    auto compare = [&](const std::vector<uint32_t>& was, const std::vector<uint32_t>& is, const std::string& what) {
+        if (was == is) return;
+        out += " The " + what + " were at locations " + locationList(was) + " and are now at " + locationList(is) + ".";
+    };
+    compare(before.vertexIn, now.vertexIn, "vertex shader's inputs");
+    compare(before.carrierOut, now.carrierOut, carrier + " shader's outputs");
+    compare(before.fragmentIn, now.fragmentIn, "fragment shader's inputs");
+    compare(before.fragmentOut, now.fragmentOut, "fragment shader's outputs");
+    return out;
+}
 
 Interface interfaceOf(const Build& b) {
     using Category = slang::ParameterCategory;
@@ -1310,12 +1337,13 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
             throw CompileError(path + ": a watch in the " + carrier + " shader needs the " + carrier +
                                " and the fragment entry point to be written in this file, as [shader(\"" + carrier +
                                "\")] and [shader(\"fragment\")], not in a file it includes");
-        if (!(interfaceOf(b) == original))
+        if (const Interface wrapped = interfaceOf(b); !(wrapped == original))
             throw CompileError(path + ": gpuspy could not add the outputs that carry the " + carrier +
                                " shader's watches without moving the shader's own inputs and outputs. Giving "
                                "every " + carrier + " output and fragment input a [[vk::location(n)]], or "
                                "none of them, usually helps; otherwise watch the value in the "
-                               "fragment shader instead.");
+                               "fragment shader instead." + movedIn(original, wrapped, carrier) +
+                               " (Slang " + slangVersion() + ".)");
         // Two locations per watch, and one for every four of their kinds
         // (see GpuspyVaryings).
         // (A mesh shader sends each watch once: one location less apiece.)

@@ -143,7 +143,7 @@ cd gpuspy-v1.2.3-linux-x86_64
 
 The folder has the program, its `shaders/`, the `examples/`, this README and
 the libraries of the Slang compiler, and can be moved as a whole. No SDK has
-to be installed. `gpuspy --version` says which release it is.
+to be installed. `gpuspy --version` says which release it is, and which Slang it has.
 
 - **macOS** marks what a browser downloads as not to be trusted, and the
   program is not signed by a developer account. Once, after unpacking:
@@ -224,8 +224,8 @@ on the picture orbits the camera. Edits survive reloads but are not written to
 the project file; `Copy as JSON` puts them on the clipboard in its format.
 
 `Space` plays and pauses, the arrow keys step a frame, `Home` goes back to the
-first, `Ctrl+S` saves a capture of the frame on screen, and `Ctrl +` and
-`Ctrl -` change the size of the interface.
+first, `Ctrl+S` saves a capture of the frame on screen, `Ctrl +` and
+`Ctrl -` change the size of the interface, and `Ctrl+Q` quits.
 
 ## Without a window
 

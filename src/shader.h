@@ -168,6 +168,9 @@ struct ShaderProgram {
     const ShaderParam* findParam(const std::string& name) const;
 };
 
+// Which Slang this gpuspy compiles with, as Slang names itself: "2026.22".
+std::string slangVersion();
+
 struct CompileOptions {
     bool columnMajor = false;              // matrix layout in buffers
     std::vector<std::string> searchPaths;  // extra #include / import directories
