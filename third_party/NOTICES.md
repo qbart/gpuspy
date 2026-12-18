@@ -12,7 +12,7 @@ full texts that a licence asks to be passed on are in this folder.
 | Vulkan headers | Copyright The Khronos Group Inc. | Apache 2.0 or MIT |
 | JSON for Modern C++ | Copyright (c) 2013-2023 Niels Lohmann | MIT |
 | cgltf, with jsmn | Copyright (c) 2018-2021 Johannes Kuhlmann, (c) 2010 Serge A. Zaitsev | MIT |
-| tinyobjloader, with parts of fast_float | Copyright (c) 2012-Present Syoyo Fujita and many contributors, (c) 2021 The fast_float authors | MIT |
+| tinyobjloader, with parts of fast_float (changed: five helper functions made `constexpr`, marked `gpuspy:` in the file) | Copyright (c) 2012-Present Syoyo Fujita and many contributors, (c) 2021 The fast_float authors | MIT |
 | stb_image, stb_image_write | Copyright (c) 2017 Sean Barrett | MIT or public domain |
 | MoltenVK, in a release for macOS | Copyright The Brenwill Workshop Ltd. and contributors, see `moltenvk.txt` | Apache 2.0 |
 

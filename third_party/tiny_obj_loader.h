@@ -1414,33 +1414,42 @@ template <typename T> struct underlying_type {
 // --- ff_errc (replaces std::errc, our own enum - no system_error needed) ---
 enum class ff_errc { ok = 0, invalid_argument = 22, result_out_of_range = 34 };
 
+// gpuspy: the five functions below were plain `inline`. fast_float, further
+// down, calls them from functions it declares constexpr, which Microsoft's
+// compiler refuses (C3615) where GCC and Clang only would with a warning on.
+#if defined(__cpp_constexpr) && __cpp_constexpr >= 201304
+#define TINYOBJ_FF_CONSTEXPR14 constexpr
+#else
+#define TINYOBJ_FF_CONSTEXPR14 inline
+#endif
+
 // --- min_val (replaces std::min, avoids Windows min/max macro conflicts) ---
 template <typename T>
-inline T min_val(T a, T b) { return (b < a) ? b : a; }
+TINYOBJ_FF_CONSTEXPR14 T min_val(T a, T b) { return (b < a) ? b : a; }
 
 // --- copy_n ---
 template <typename InputIt, typename Size, typename OutputIt>
-inline OutputIt copy_n(InputIt first, Size count, OutputIt result) {
+TINYOBJ_FF_CONSTEXPR14 OutputIt copy_n(InputIt first, Size count, OutputIt result) {
   for (Size i = 0; i < count; ++i) *result++ = *first++;
   return result;
 }
 
 // --- copy_backward ---
 template <typename BidirIt1, typename BidirIt2>
-inline BidirIt2 copy_backward(BidirIt1 first, BidirIt1 last, BidirIt2 d_last) {
+TINYOBJ_FF_CONSTEXPR14 BidirIt2 copy_backward(BidirIt1 first, BidirIt1 last, BidirIt2 d_last) {
   while (first != last) *(--d_last) = *(--last);
   return d_last;
 }
 
 // --- fill ---
 template <typename ForwardIt, typename T>
-inline void fill(ForwardIt first, ForwardIt last, const T &value) {
+TINYOBJ_FF_CONSTEXPR14 void fill(ForwardIt first, ForwardIt last, const T &value) {
   for (; first != last; ++first) *first = value;
 }
 
 // --- distance ---
 template <typename It>
-inline typename conditional<true, long long, It>::type
+TINYOBJ_FF_CONSTEXPR14 typename conditional<true, long long, It>::type
 distance(It first, It last) {
   return last - first;
 }
