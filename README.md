@@ -605,7 +605,7 @@ point, a task shader, can run before it and decide how many mesh shaders to
 start, or none. `examples/meshlets` draws a sphere that way and leaves out
 what is above a moving cut.
 
-![The meshlets example in the window: half a sphere in patches of different colours, with the watches of the mesh shader for the patch under the pointer](docs/window-meshlets.png)
+![The meshlets example in the window: a sphere in patches of different colours, with the two shapes in the list and the watches of the mesh shader for the patch under the pointer](docs/window-meshlets.png)
 
 gpuspy cuts the pass's mesh into **meshlets**, patches of triangles small
 enough for one run of the mesh shader, and offers them as buffers:
