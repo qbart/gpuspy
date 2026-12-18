@@ -4,13 +4,29 @@ name: release
 # gpuspy for Linux, Windows and macOS, all 64-bit, and puts the three archives
 # on a GitHub release of that tag.
 #
-# Run by hand (Actions > release > Run workflow) it only builds: the archives
-# are then artifacts of the run, and no release is made.
+# A push to main that changes what gpuspy is built from, and a run by hand
+# (Actions > release > Run workflow), only build: the archives are then
+# artifacts of the run, and no release is made. That is how a change that
+# does not build on one of the three is found before there is a tag.
 
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - scripts/**
+      - CMakeLists.txt
+      - src/**
+      - shaders/**
+      - examples/**
+      - third_party/**
   workflow_dispatch:
+
+# A newer push to the same branch makes the build of the older one pointless.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -40,7 +56,24 @@ jobs:
       # archives it. The same script works by hand.
       - name: Build and package
         shell: bash
-        run: bash scripts/package.sh "${GITHUB_REF_NAME//\//-}" dist
+        run: |
+          set -o pipefail
+          bash scripts/package.sh "${GITHUB_REF_NAME//\//-}" dist 2>&1 | tee build.log
+
+      # The log of a run can only be read by who is signed in; what is said
+      # here is on the page of the run for everyone.
+      - name: Say what failed
+        if: failure()
+        shell: bash
+        run: |
+          say() { # <title>: the lines it is given, as one message
+            local text
+            text=$(tr -d '\r' | cut -c1-400 | sed -e 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')
+            if [ -n "$text" ]; then echo "::error title=$1::$text"; fi
+          }
+          touch build.log
+          { grep -E 'error|Error|FAILED|fatal|undefined|unresolved' build.log || true; } | awk '!seen[$0]++' | head -n 30 | say "${{ matrix.name }}: errors"
+          tail -n 30 build.log | say "${{ matrix.name }}: the end of the log"
 
       - uses: actions/upload-artifact@v7
         with:

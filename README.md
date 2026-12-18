@@ -164,8 +164,9 @@ tags the commit you are on and pushes it to `main`, with the tag, on every
 remote that `git remote` lists. It refuses while there are changes that are
 not committed or when the tag is already there. On the GitHub remote the tag
 starts `.github/workflows/release.yml`, which runs `scripts/package.sh` on
-Linux, Windows and macOS and then makes the release. Started by hand under
-Actions the workflow only builds, which is the way to try it before a tag.
+Linux, Windows and macOS and then makes the release. A push to `main` that
+changes the sources, and a run started by hand under Actions, only build, so
+that a change that does not build on one of the three shows before a tag.
 
 `make package` (or `scripts/package.sh <version> <folder>`) makes the archive
 for the machine it runs on, the same way: it downloads Slang, the Vulkan
