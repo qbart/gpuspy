@@ -67,6 +67,7 @@ namespace {
 
 const char* kWatchPrefix = "watch_";
 const char* kTriggerPrefix = "trigger_";
+const char* kShapePrefix = "shape_";
 
 // File name for a watch, without extension. It does not contain the line
 // number, so the file keeps its name while the shader is edited around it.
@@ -142,7 +143,8 @@ void clearCaptureFiles(const std::filesystem::path& directory) {
         if (!entry.is_regular_file(ignored)) continue;
         std::string name = entry.path().filename().string();
         std::string ext = entry.path().extension().string();
-        bool watchFile = (startsWith(name, kWatchPrefix) || startsWith(name, kTriggerPrefix)) &&
+        bool watchFile = (startsWith(name, kWatchPrefix) || startsWith(name, kTriggerPrefix) ||
+                          startsWith(name, kShapePrefix)) &&
                          (ext == ".png" || ext == ".npy");
         if (watchFile || name == "color.png" || name == "color.npy" || name == "capture.json")
             stale.push_back(entry.path());
@@ -306,6 +308,22 @@ void writeCapture(const std::string& directory, const Frame& frame,
         const std::string& stem = stems[w];
         writePng(at(stem + ".png"), frame.width, frame.height, rgba);
         entry["image"] = stem + ".png";
+        // The mesh drawn where this watch puts it, when that was asked for.
+        for (auto& shape : frame.shapes) {
+            if (shape.watch != w || !startsWith(stem, kWatchPrefix)) continue;
+            const std::string file = kShapePrefix + stem.substr(strlen(kWatchPrefix)) + ".png";
+            if (shape.colorFloat.empty()) {
+                writePng(at(file), frame.width, frame.height, shape.color);
+            } else {
+                Frame drawn;
+                drawn.width = frame.width, drawn.height = frame.height;
+                drawn.colorFloat = shape.colorFloat;
+                std::vector<uint8_t> bytes(pixels * 4);
+                colorPixels(drawn, bytes.data());
+                writePng(at(file), frame.width, frame.height, bytes);
+            }
+            entry["shape"] = file;
+        }
         entry["imageRange"] = {range[0], range[1]};
 
         std::vector<float> raw(pixels * n);

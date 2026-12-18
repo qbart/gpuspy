@@ -50,6 +50,9 @@ public:
         int layer = -1;
         float range[2] = {0, 1};
         const Image* picture = nullptr;
+        // With layer -1, a picture of the renderer's size and colour format
+        // to show in place of its colour target.
+        const Image* source = nullptr;
     };
     // Records the making of at most kMaxPreviews pictures. The sources may be
     // drawn, and the pictures shown, in the same command buffer. The commands

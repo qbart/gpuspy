@@ -407,6 +407,9 @@ private:
     void followCanvas(double now);
     bool wireShown(size_t pass) const;
     void applyWireframe();
+    const Image* shapeOf(const Tile& tile) const;
+    bool wantsShape(const Tile& tile) const;
+    void followShapes();
     void reload(const std::vector<std::string>& changed);
     void renderFrame();
     void refreshPictures(double now);
@@ -506,9 +509,11 @@ private:
     // Wireframe: -1 as the project file says, else 0 or 1 for every pass that
     // draws a mesh other than the fullscreen triangle.
     int wire_ = -1;
-    // Shapes chosen here, by the name of the pass: the watch its mesh is
-    // drawn at, "" for where the shader puts it whatever the file says.
-    std::map<std::string, std::string> shapes_;
+    // Shapes: a watch of the vertex shader shown as the mesh drawn where it
+    // puts it, rather than as its values on the mesh as the shader drew it.
+    // By the key of the tile, for those it was chosen for here; a float3 or
+    // a float4 is a shape until told otherwise, a float2 is not.
+    std::map<std::string, bool> shapeChoice_;
     bool fit_ = true;
     float zoom_ = 1;      // window pixels per image pixel
     ImVec2 centre_{0, 0}; // image position shown in the middle of the canvas
@@ -837,6 +842,61 @@ bool Viewer::wireShown(size_t index) const {
     return wire_ < 0 || fullscreen ? pass.render.wireframe : wire_ == 1;
 }
 
+// The picture of the mesh drawn where a tile's watch puts it, if the frame
+// drawn last has one and the watch turned out to be a position.
+// Whether a watch is shown as a shape, as far as the choice goes: whether it
+// can be is for shapeOf() and Session::shapesOf() to say.
+bool Viewer::wantsShape(const Tile& tile) const {
+    if (!session_ || tile.watch < 0) return false;
+    auto chosen = shapeChoice_.find(tile.key);
+    if (chosen != shapeChoice_.end()) return chosen->second;
+    const SessionPass& pass = session_->passes[tile.pass];
+    return (size_t)tile.watch < pass.frame.watches.size() && pass.frame.watches[(size_t)tile.watch].components >= 3;
+}
+
+const Image* Viewer::shapeOf(const Tile& tile) const {
+    if (!session_) return nullptr;
+    const SessionPass& pass = session_->passes[tile.pass];
+    if (tile.watch < 0) {
+        // The colour stays what the shader draws while the pass is drawn as
+        // the shape of the selected watch.
+        for (size_t i = 0; pass.shape >= 0 && i < pass.renderer->shapeViewCount(); i++)
+            if (pass.renderer->shapeViewWatch(i) == Renderer::kAsDrawn) return &pass.renderer->shapeViewImage(i);
+        return nullptr;
+    }
+    if ((size_t)tile.watch >= pass.frame.watches.size() || !wantsShape(tile)) return nullptr;
+    const WatchResult& seen = pass.frame.watches[(size_t)tile.watch];
+    if (seen.kind != WatchKind::Float || seen.components < 2) return nullptr;
+    for (size_t i = 0; i < pass.renderer->shapeViewCount(); i++)
+        if (pass.renderer->shapeViewWatch(i) == (size_t)tile.watch) return &pass.renderer->shapeViewImage(i);
+    return nullptr;
+}
+
+// The pass of the selected picture is drawn as that picture's shape, so that
+// the mouse reads the watches at the points of the shape. Every other pass,
+// and that one when another picture is selected, is drawn as its project
+// file says.
+void Viewer::followShapes() {
+    if (!session_) return;
+    const Tile* current = selected();
+    for (size_t p = 0; p < session_->passes.size(); p++) {
+        SessionPass& pass = session_->passes[p];
+        const auto& watches = pass.renderer->program().watches;
+        std::string want = pass.pass->shapeWatch;
+        if (current && current->pass == p && wantsShape(*current))
+            for (size_t watch : session_->shapesOf(p))
+                if (watch == (size_t)current->watch) want = watches[watch].name;
+        const std::string now = pass.shape >= 0 ? watches[(size_t)pass.shape].name : std::string();
+        if (want == now) continue;
+        try {
+            session_->setShape(p, want);
+        } catch (const std::exception&) {
+            session_->setShape(p, "");
+        }
+        needRender_ = true;
+    }
+}
+
 void Viewer::applyWireframe() {
     if (!session_) return;
     bool refused = false;
@@ -951,22 +1011,14 @@ void Viewer::reload(const std::vector<std::string>& changed) {
         }
     }
 
-    // A shape chosen here stays for as long as its watch does, seen from
-    // where it was seen.
-    for (size_t i = 0; i < fresh->passes.size(); i++) {
+    // What shapes are seen with stays too, as long as the file's camera does.
+    for (size_t i = 0; session_ && i < fresh->passes.size(); i++) {
         Pass& pass = fresh->project.passes[i];
-        auto chosen = shapes_.find(pass.name);
-        if (chosen == shapes_.end()) continue;
-        try {
-            fresh->setShape(i, chosen->second);
-        } catch (const std::exception&) {
-            fresh->setShape(i, pass.shapeWatch);
-            shapes_.erase(chosen);
-            continue;
-        }
-        const Pass* before = session_ ? session_->project.findPass(pass.name) : nullptr;
-        if (before) pass.shapeCamera = before->shapeCamera;
+        const Pass* before = session_->project.findPass(pass.name);
+        if (before && same(originals_[(size_t)(before - session_->project.passes.data())].camera, originals[i].camera))
+            pass.shapeCamera = before->shapeCamera;
     }
+    fresh->shapePictures = true;
 
     destroyTiles();
     vkDeviceWaitIdle(gpu_->device);
@@ -1053,7 +1105,11 @@ void Viewer::refreshPictures(double now) {
         job.renderer = pass.renderer.get();
         job.layer = tile.watch;
         job.picture = &tile.picture.image;
-        if (tile.watch >= 0) {
+        job.source = shapeOf(tile);
+        if (job.source) {
+            // The mesh where the watch puts it, as the fragment shader coloured it.
+            job.layer = -1;
+        } else if (tile.watch >= 0) {
             const WatchResult& watch = pass.frame.watches[tile.watch];
             const WatchStats& stats = pass.stats[tile.watch];
             auto choice = ranges_.find(tile.key);
@@ -1346,6 +1402,8 @@ void Viewer::canvas(Tile& tile, ImVec2 size) {
     if (orbiting) {
         Pass& seen = session_->project.passes[cameraPass];
         Camera& camera = shaped ? seen.shapeCamera : seen.camera;
+        // Turning the pass's own camera takes the view of its shapes along.
+        const bool both = !shaped;
         if (io.MouseDelta.x != 0 || io.MouseDelta.y != 0) {
             camera.yaw -= io.MouseDelta.x * 0.4f;
             camera.pitch = std::clamp(camera.pitch + io.MouseDelta.y * 0.4f, -89.0f, 89.0f);
@@ -1355,6 +1413,7 @@ void Viewer::canvas(Tile& tile, ImVec2 size) {
             camera.distance = std::clamp(camera.distance * std::pow(0.9f, io.MouseWheel), 0.01f, 1e6f);
             needRender_ = true;
         }
+        if (both) seen.shapeCamera = seen.camera;
     }
     const float width = (float)tile.picture.image.width, height = (float)tile.picture.image.height;
     const ImVec2 middle(origin.x + size.x / 2, origin.y + size.y / 2);
@@ -1475,42 +1534,29 @@ void Viewer::centre() {
         }
         ImGui::SetItemTooltip("W\nDraw the edges of the triangles instead of filling them, in every pass\n"
                               "that draws a mesh. The project file can say \"wireframe\": true for a pass.");
-        const std::vector<std::string> shapes = session_->shapesOf((size_t)tile->pass);
-        if (!shapes.empty() || pass.shape >= 0) {
-            const std::string current =
-                pass.shape >= 0 ? pass.renderer->program().watches[(size_t)pass.shape].name : std::string();
-            auto choose = [&](const std::string& name) {
-                Pass& chosen = session_->project.passes[(size_t)tile->pass];
-                try {
-                    session_->setShape((size_t)tile->pass, name);
-                } catch (const std::exception& e) {
-                    status_ = e.what();
-                    statusIsError_ = true;
-                    return;
-                }
-                shapes_[chosen.name] = name;
-                chosen.shapeCamera = chosen.camera;
-                needRender_ = true;
-            };
+        bool canBeShape = false;
+        for (size_t watch : session_->shapesOf((size_t)tile->pass))
+            canBeShape = canBeShape || (tile->watch >= 0 && watch == (size_t)tile->watch);
+        if (canBeShape) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(190 * scale_);
-            if (ImGui::BeginCombo("##shape", current.empty() ? "Shape: as drawn" : ("Shape: " + current).c_str())) {
-                if (ImGui::Selectable("as drawn", current.empty())) choose("");
-                for (auto& name : shapes)
-                    if (ImGui::Selectable(name.c_str(), name == current)) choose(name);
-                ImGui::EndCombo();
+            bool shape = wantsShape(*tile);
+            if (ImGui::Checkbox("Shape", &shape)) {
+                shapeChoice_[tile->key] = shape;
+                for (auto& other : tiles_) other.stale = true;
+                needRender_ = true;
             }
-            ImGui::SetItemTooltip("Draw the mesh where a watch of the vertex shader puts it instead of where the\n"
-                                  "shader does: the shape the mesh has at that point of the shader. A float4 is\n"
-                                  "divided by its w. Right-drag looks around the shape without moving the\n"
-                                  "camera the shader is given. The project file can say \"shape\": \"<watch>\".");
+            ImGui::SetItemTooltip("On: the mesh drawn where this watch puts it, which is the shape the mesh has\n"
+                                  "at that point of the vertex shader, in the fragment shader's colours. A\n"
+                                  "float4 is divided by its w. Right-drag looks around the shape without\n"
+                                  "moving the camera the shader is given.\n"
+                                  "Off: the values of the watch, on the mesh as the shader draws it.");
         }
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("%.0f%%", zoom_ * 100);
 
         if (tile->watch >= 0 && (size_t)tile->watch < pass.frame.watches.size() &&
-            pass.frame.watches[tile->watch].kind != WatchKind::None) {
+            pass.frame.watches[tile->watch].kind != WatchKind::None && !shapeOf(*tile)) {
             ImGui::SameLine(0, 18 * scale_);
             auto found = ranges_.find(tile->key);
             int mode = found == ranges_.end() ? 0 : (int)found->second.mode;
@@ -2113,6 +2159,7 @@ int Viewer::run() {
                 nextFrameAt_ = std::max(nextFrameAt_ + 1.0 / session_->project.fps, now - 0.1);
                 needRender_ = true;
             }
+            followShapes();
             if (needRender_) renderFrame();
             refreshPictures(now);
         }

@@ -18,12 +18,12 @@ Things known to be worth doing, not yet done.
 
 ## Watches
 
-- **Shapes.** The mesh can be drawn where a watch of the vertex or the domain
-  shader puts it (`"shape"`, see the README). Left out: the same for what a
-  geometry or a mesh shader makes; a small picture of its own shape on every
-  watch in the list, so that the steps can be compared without switching; a
-  grid and axes to tell where the origin is; the camera a shape is seen with
-  in the project file (the window has one, `gpuspy run` uses the pass's).
+- **Shapes.** A position watched in the vertex or the domain shader is shown
+  as the mesh drawn where it puts it (see the README). Left out: the same for
+  what a geometry or a mesh shader makes; a grid and axes to tell where the
+  origin is; a way to say in the shader which watches are positions, in place
+  of the guess that a float3 or float4 is one; the camera shapes are seen
+  with in the project file (the window has one, `gpuspy run` uses the pass's).
 - **Vertices that never reach the screen.** A watch in the vertex shader is
   carried to the pixels as extra vertex outputs, so it only shows vertices of
   visible triangles. A vertex whose position turns into NaN makes its triangles

@@ -391,6 +391,9 @@ int run(Host& host, const std::string& projectPath, const RunOptions& options,
     reporter.info = [](const std::string& line) { printf("%s\n", line.c_str()); };
     reporter.warning = [](const std::string& text) { fprintf(stderr, "%s", text.c_str()); };
     Session session(host, projectPath, options.frames, files, reporter);
+    // Next to each capture, the mesh as it is at every position its vertex
+    // shader watches.
+    session.shapePictures = true;
     const Project& project = session.project;
     const bool passList = project.hasPassList;
     Gpu& gpu = host.device();

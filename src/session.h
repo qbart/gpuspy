@@ -152,10 +152,16 @@ public:
 
     FrameTime timeOf(uint32_t frame) const;
 
-    // The watches of a pass the mesh can be drawn at: positions watched in
-    // its vertex or its domain shader. A watch the last frame showed to be
-    // something else than a float2, float3 or float4 is left out.
-    std::vector<std::string> shapesOf(size_t pass) const;
+    // The watches of a pass the mesh can be drawn at, as places in its
+    // program's list: positions watched in its vertex or its domain shader. A
+    // watch the last frame showed to be something else than a float2, float3
+    // or float4 is left out.
+    std::vector<size_t> shapesOf(size_t pass) const;
+    // Has every pass draw, next to each frame, its mesh where each of those
+    // watches puts it: Renderer::shapeViewImage() on the GPU, and
+    // Frame::shapes when the frame is brought to the CPU. Each is seen with
+    // the pass's `shapeCamera`.
+    bool shapePictures = false;
     // Draws the mesh of a pass where the watch of that name puts it, from the
     // next frame on; "" for where the shader does. Throws std::runtime_error
     // saying why if the watch cannot be a shape.

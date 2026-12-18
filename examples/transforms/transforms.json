@@ -1,27 +1,20 @@
-// A box taken from the mesh to the screen one transform at a time; see
-// transforms.slang for the watches.
+// A cube deformed in three steps by one vertex shader; see transforms.slang.
 //   gpuspy view examples/transforms/transforms.json
-// In the window, Shape draws the box as it is after any of the steps.
+// The window shows the mesh as it is after each step: the pictures of the
+// three watches on the left. `gpuspy run` writes them as shape_*.png.
 {
   "shader": "transforms.slang",
-  // The same for `gpuspy run`: the box where this watch puts it.
-  // "shape": "2 scaled",
   "size": [512, 512],
   "mesh": "cube",
   "clearColor": [0.02, 0.02, 0.03, 1],
-  "frames": 240,
 
-  "camera": { "distance": 5, "yaw": 25, "pitch": 20, "fov": 45 },
+  "camera": { "distance": 6.5, "yaw": -28, "pitch": 22, "fov": 45 },
 
   "inputs": {
-    // The three steps that put the box in the world. Change one and watch
-    // which of the positions change with it.
-    "object.scale": [1.4, 0.5, 0.8],
-    "object.turn": "=time * pi / 4",
-    "object.offset": [0, "=sin(time * pi / 2) * 0.6", 0],
+    // Change these in the window and watch which of the shapes change.
+    "deform.skew": 0.6,
+    "deform.squash": 0.4,
 
-    "camera.view": "@view",
-    "camera.proj": "@proj",
-    "camera.resolution": "@resolution"
+    "camera.viewProj": "@viewProj"
   }
 }

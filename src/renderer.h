@@ -58,6 +58,15 @@ struct Frame {
     std::vector<uint8_t> color;    // RGBA8 targets: the stored bytes
     std::vector<float> colorFloat; // RGBA32F targets
     std::vector<WatchResult> watches;
+    // The mesh drawn where a watch puts it, for the watches that were asked
+    // for (see Renderer::setShapeViews): the colours the fragment shader gave
+    // it there, as `color` or `colorFloat` have them.
+    struct Shape {
+        size_t watch = 0; // its place in `watches`
+        std::vector<uint8_t> color;
+        std::vector<float> colorFloat;
+    };
+    std::vector<Shape> shapes;
 };
 
 // One pixel of a rendered frame: its colour and the value of every watch.
@@ -150,6 +159,23 @@ public:
     // is ShaderProgram::shapeSlot() of the watch; -1 goes back to where the
     // shader puts the mesh.
     void setShape(int slot, const float* rows);
+    // Pictures of the mesh drawn where watches of the carrier put it, made
+    // next to every frame from the next one on and without changing it: one
+    // for each entry, which names a watch by its place in the program's list
+    // and gives the 16 numbers of the camera it is seen with. A watch that
+    // cannot be a shape (shapeSlot() < 0) gets none. `kAsDrawn` in place of a
+    // watch asks for the mesh where the shader puts it, which is of use while
+    // setShape() has the frame itself drawn as a shape.
+    static constexpr size_t kAsDrawn = (size_t)-1;
+    struct ShapeView {
+        size_t watch = 0;
+        float rows[16] = {};
+    };
+    void setShapeViews(const std::vector<ShapeView>& views);
+    size_t shapeViewCount() const { return shapeViewCount_; }
+    size_t shapeViewWatch(size_t i) const { return shapeTargets_[i].watch; }
+    // Readable as a texture once a frame has been drawn, like colorTarget().
+    const Image& shapeViewImage(size_t i) const { return shapeTargets_[i].color; }
     bool wireframe() const { return wireframe_; }
 
     // As asked for, except for the colour format of a compute shader's target.
@@ -190,6 +216,17 @@ private:
     Buffer probeReadback_;                                 // made by the first copyPixel()
     bool probeInside_ = false;                             // the pixel copied last was inside the target
     Buffer spyEnabled_, spyDisabled_;
+    // What a shape view is drawn into and with: a picture, and gpuspy's
+    // parameters saying which watch and which camera.
+    struct ShapeTarget {
+        size_t watch = 0;
+        Image color;
+        Buffer params, readback;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+    };
+    std::vector<ShapeTarget> shapeTargets_; // the first shapeViewCount_ are in use
+    size_t shapeViewCount_ = 0;
+    VkDescriptorPool shapePool_ = VK_NULL_HANDLE;
 
     std::vector<VkDescriptorSetLayout> setLayouts_;
     std::vector<VkDescriptorSet> sets_; // by set index; null for unused sets

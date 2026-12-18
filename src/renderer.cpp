@@ -540,6 +540,15 @@ void Renderer::destroyAll() {
     gpu_.destroy(rayTable_);
     if (pipelineLayout_) vkDestroyPipelineLayout(device, pipelineLayout_, nullptr);
     if (descriptorPool_) vkDestroyDescriptorPool(device, descriptorPool_, nullptr);
+    if (shapePool_) vkDestroyDescriptorPool(device, shapePool_, nullptr);
+    shapePool_ = VK_NULL_HANDLE;
+    for (auto& target : shapeTargets_) {
+        gpu_.destroy(target.color);
+        gpu_.destroy(target.params);
+        gpu_.destroy(target.readback);
+    }
+    shapeTargets_.clear();
+    shapeViewCount_ = 0;
     for (auto layout : setLayouts_) vkDestroyDescriptorSetLayout(device, layout, nullptr);
     if (sampler_) vkDestroySampler(device, sampler_, nullptr);
     if (clampSampler_) vkDestroySampler(device, clampSampler_, nullptr);
@@ -585,6 +594,63 @@ void Renderer::setShape(int slot, const float* rows) {
         SpyParams* params = (SpyParams*)buffer->mapped;
         params->shape = slot < 0 ? 0 : (uint32_t)slot + 1;
         if (slot >= 0) memcpy(params->shapeRows, rows, sizeof params->shapeRows);
+    }
+}
+
+void Renderer::setShapeViews(const std::vector<ShapeView>& views) {
+    shapeViewCount_ = 0;
+    if (!program_.shapes || !spyEnabled_.mapped) return;
+    const uint32_t layers = (uint32_t)program_.watches.size();
+    uint32_t most = 0;
+    for (auto& watch : program_.watches) most += watch.carried;
+    for (const ShapeView& view : views) {
+        const int slot = view.watch == kAsDrawn ? -1 : program_.shapeSlot(view.watch);
+        if ((slot < 0 && view.watch != kAsDrawn) || shapeViewCount_ >= most + 1) continue;
+        if (!shapePool_) {
+            const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, most + 1},
+                                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, (most + 1) * 2}};
+            VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            info.maxSets = most + 1;
+            info.poolSizeCount = 2;
+            info.pPoolSizes = sizes;
+            check(vkCreateDescriptorPool(gpu_.device, &info, nullptr, &shapePool_), "creating a descriptor pool");
+        }
+        if (shapeViewCount_ == shapeTargets_.size()) {
+            ShapeTarget target;
+            target.color = gpu_.createImage(settings_.width, settings_.height, 1, colorFormat_,
+                                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                                VK_IMAGE_USAGE_SAMPLED_BIT,
+                                            VK_IMAGE_ASPECT_COLOR_BIT, false);
+            target.params = gpu_.createBuffer(sizeof(SpyParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+            VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            allocate.descriptorPool = shapePool_;
+            allocate.descriptorSetCount = 1;
+            allocate.pSetLayouts = &setLayouts_[program_.spySet];
+            check(vkAllocateDescriptorSets(gpu_.device, &allocate, &target.set), "allocating a descriptor set");
+            // The watch images are bound because the layout has them; with
+            // `enabled` 0 nothing is written to them.
+            VkDescriptorBufferInfo bufferInfo{target.params.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorImageInfo valuesInfo{VK_NULL_HANDLE, watchValues_.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo metaInfo{VK_NULL_HANDLE, watchMeta_.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet writes[3] = {};
+            for (int i = 0; i < 3; i++) {
+                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[i].dstSet = target.set;
+                writes[i].dstBinding = (uint32_t)i;
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            }
+            writes[0].pBufferInfo = &bufferInfo;
+            writes[1].pImageInfo = &valuesInfo;
+            writes[2].pImageInfo = &metaInfo;
+            vkUpdateDescriptorSets(gpu_.device, 3, writes, 0, nullptr);
+            shapeTargets_.push_back(target);
+        }
+        ShapeTarget& target = shapeTargets_[shapeViewCount_++];
+        target.watch = view.watch;
+        SpyParams params{0, layers, (uint32_t)(slot + 1), 0, {}};
+        memcpy(params.shapeRows, view.rows, sizeof params.shapeRows);
+        memcpy(target.params.mapped, &params, sizeof params);
     }
 }
 
@@ -1028,34 +1094,52 @@ void Renderer::draw(VkCommandBuffer cmd) {
     rendering.colorAttachmentCount = 1;
     rendering.pColorAttachments = &colorAttachment;
     rendering.pDepthAttachment = &depthAttachment;
-    vkCmdBeginRendering(cmd, &rendering);
 
-    for (uint32_t i = 0; i < vertexBuffers_.size(); i++) {
-        VkDeviceSize offset = 0;
-        vkCmdBindVertexBuffers(cmd, i, 1, &vertexBuffers_[i].buffer, &offset);
-    }
-    if (indexBuffer_.buffer) vkCmdBindIndexBuffer(cmd, indexBuffer_.buffer, 0, VK_INDEX_TYPE_UINT32);
-    for (uint32_t i = 0; i < sets_.size(); i++)
-        if (sets_[i])
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, i, 1,
-                                    &sets_[i], 0, nullptr);
-    if (pushConstants_)
-        for (auto& bp : buffers_)
-            if (bp.param == pushConstants_)
-                vkCmdPushConstants(cmd, pipelineLayout_, stages_, 0, (uint32_t)bp.bytes.size(),
-                                   bp.bytes.data());
+    // The mesh into `target`, with gpuspy's parameters as the two sets have
+    // them: `first` for the pass that only fills in the depth, when there is
+    // one, `second` for the one that shades.
+    auto scene = [&](const Image& target, VkDescriptorSet first, VkDescriptorSet second) {
+        colorAttachment.imageView = target.view;
+        vkCmdBeginRendering(cmd, &rendering);
 
-    auto draw = [&](VkPipeline pipeline, VkDescriptorSet spySet) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        if (spySet)
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                                    program_.spySet, 1, &spySet, 0, nullptr);
-        if (meshModule_) vkCmdDrawMeshTasksEXT(cmd, meshGroups_, 1, 1);
-        else vkCmdDrawIndexed(cmd, indexCount_, 1, 0, 0, 0);
+        for (uint32_t i = 0; i < vertexBuffers_.size(); i++) {
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, i, 1, &vertexBuffers_[i].buffer, &offset);
+        }
+        if (indexBuffer_.buffer) vkCmdBindIndexBuffer(cmd, indexBuffer_.buffer, 0, VK_INDEX_TYPE_UINT32);
+        for (uint32_t i = 0; i < sets_.size(); i++)
+            if (sets_[i])
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, i, 1,
+                                        &sets_[i], 0, nullptr);
+        if (pushConstants_)
+            for (auto& bp : buffers_)
+                if (bp.param == pushConstants_)
+                    vkCmdPushConstants(cmd, pipelineLayout_, stages_, 0, (uint32_t)bp.bytes.size(),
+                                       bp.bytes.data());
+
+        auto draw = [&](VkPipeline pipeline, VkDescriptorSet spySet) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            if (spySet)
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+                                        program_.spySet, 1, &spySet, 0, nullptr);
+            if (meshModule_) vkCmdDrawMeshTasksEXT(cmd, meshGroups_, 1, 1);
+            else vkCmdDrawIndexed(cmd, indexCount_, 1, 0, 0, 0);
+        };
+        if (twoPass_) draw(wireframe_ ? lineDepthPipeline_ : depthPipeline_, first);
+        draw(wireframe_ ? linePipeline_ : pipeline_, second);
+        vkCmdEndRendering(cmd);
     };
-    if (twoPass_) draw(wireframe_ ? lineDepthPipeline_ : depthPipeline_, spySetDisabled_);
-    draw(wireframe_ ? linePipeline_ : pipeline_, spySetEnabled_);
-    vkCmdEndRendering(cmd);
+
+    // The shape views first, each with the depth to itself; they leave the
+    // watch images alone. Then the frame.
+    for (size_t i = 0; i < shapeViewCount_; i++) {
+        const ShapeTarget& target = shapeTargets_[i];
+        transition(cmd, target.color, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        scene(target.color, target.set, target.set);
+        transition(cmd, target.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    scene(color_, spySetDisabled_, spySetEnabled_);
 
     // Leave both targets readable as textures for the passes that follow,
     // and the watch images settled for whoever reads them next.
@@ -1094,6 +1178,16 @@ void Renderer::copyFrame(VkCommandBuffer cmd) {
                            colorReadback_.buffer, 1, &region);
     transition(cmd, color_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    for (size_t i = 0; i < shapeViewCount_; i++) {
+        ShapeTarget& target = shapeTargets_[i];
+        if (!target.readback.buffer)
+            target.readback = gpu_.createBuffer((VkDeviceSize)width * height * colorBytes,
+                                                VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        transition(cmd, target.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        vkCmdCopyImageToBuffer(cmd, target.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               target.readback.buffer, 1, &region);
+        transition(cmd, target.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
     if (watching) {
         region.imageSubresource.layerCount = layers;
         vkCmdCopyImageToBuffer(cmd, watchValues_.image, VK_IMAGE_LAYOUT_GENERAL,
@@ -1116,6 +1210,19 @@ Frame Renderer::frame() {
     } else {
         const uint8_t* src = (const uint8_t*)colorReadback_.mapped;
         frame.color.assign(src, src + pixels * 4);
+    }
+    for (size_t i = 0; i < shapeViewCount_; i++) {
+        if (!shapeTargets_[i].readback.mapped || shapeTargets_[i].watch == kAsDrawn) continue;
+        Frame::Shape shape;
+        shape.watch = shapeTargets_[i].watch;
+        if (settings_.colorFormat == ColorFormat::Rgba32f) {
+            const float* src = (const float*)shapeTargets_[i].readback.mapped;
+            shape.colorFloat.assign(src, src + pixels * 4);
+        } else {
+            const uint8_t* src = (const uint8_t*)shapeTargets_[i].readback.mapped;
+            shape.color.assign(src, src + pixels * 4);
+        }
+        frame.shapes.push_back(std::move(shape));
     }
     for (uint32_t layer = 0; layer < layers; layer++) {
         WatchResult result;

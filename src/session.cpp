@@ -1,5 +1,6 @@
 #include "session.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -588,8 +589,23 @@ std::vector<std::string> Session::describeTiming(const RenderTiming& t) const {
     return lines;
 }
 
-std::vector<std::string> Session::shapesOf(size_t pass) const {
-    std::vector<std::string> out;
+namespace {
+
+// Before the first frame nobody knows which watches are positions, so that
+// frame draws a shape for each that could be one. Those that are not go.
+void dropShapesOfOthers(Frame& frame) {
+    auto other = [&](const Frame::Shape& shape) {
+        if (shape.watch >= frame.watches.size()) return true;
+        const WatchResult& seen = frame.watches[shape.watch];
+        return seen.kind != WatchKind::Float || seen.components < 2;
+    };
+    frame.shapes.erase(std::remove_if(frame.shapes.begin(), frame.shapes.end(), other), frame.shapes.end());
+}
+
+} // namespace
+
+std::vector<size_t> Session::shapesOf(size_t pass) const {
+    std::vector<size_t> out;
     const SessionPass& state = passes[pass];
     const ShaderProgram& program = state.renderer->program();
     for (size_t i = 0; i < program.watches.size(); i++) {
@@ -598,7 +614,7 @@ std::vector<std::string> Session::shapesOf(size_t pass) const {
             const WatchResult& seen = state.frame.watches[i];
             if (seen.kind != WatchKind::None && (seen.kind != WatchKind::Float || seen.components < 2)) continue;
         }
-        out.push_back(program.watches[i].name);
+        out.push_back(i);
     }
     return out;
 }
@@ -668,6 +684,22 @@ std::string Session::render(uint32_t frame, const std::function<void(VkCommandBu
                 for (size_t i = 0; i < 16 && i < viewProj.size(); i++) rows[i] = (float)viewProj[i];
             }
             state.renderer->setShape(slot, rows);
+            std::vector<Renderer::ShapeView> views;
+            if (shapePictures) {
+                const std::vector<double> viewProj = viewProjOf(state.pass->shapeCamera, state.pass->render.width,
+                                                                state.pass->render.height);
+                std::vector<size_t> wanted = shapesOf((size_t)(&state - passes.data()));
+                // With the frame itself drawn as a shape, one more picture
+                // shows what the shader makes of the mesh.
+                if (state.shape >= 0) wanted.push_back(Renderer::kAsDrawn);
+                for (size_t watch : wanted) {
+                    Renderer::ShapeView view;
+                    view.watch = watch;
+                    for (size_t i = 0; i < 16 && i < viewProj.size(); i++) view.rows[i] = (float)viewProj[i];
+                    views.push_back(view);
+                }
+            }
+            state.renderer->setShapeViews(views);
         }
         for (auto& rays : state.rays) {
             std::vector<Mat4> places;
@@ -706,6 +738,7 @@ std::string Session::render(uint32_t frame, const std::function<void(VkCommandBu
         state.stats.clear();
         if (readback_ == Readback::Full) {
             state.frame = state.renderer->frame();
+            dropShapesOfOthers(state.frame);
             for (auto& watch : state.frame.watches) state.stats.push_back(computeStats(watch));
         } else {
             state.frame = {};
@@ -747,6 +780,7 @@ void Session::readAll() {
     });
     for (auto& state : passes) {
         state.frame = state.renderer->frame();
+        dropShapesOfOthers(state.frame);
         state.stats.clear();
         for (auto& watch : state.frame.watches) state.stats.push_back(computeStats(watch));
     }

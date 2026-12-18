@@ -238,7 +238,7 @@ void Inspector::preview(VkCommandBuffer cmd, const std::vector<Preview>& jobs) {
     for (const Preview& job : jobs) {
         const Renderer& renderer = *job.renderer;
         const Image& picture = *job.picture;
-        const Image& color = renderer.colorTarget();
+        const Image& color = job.layer < 0 && job.source ? *job.source : renderer.colorTarget();
         const uint32_t width = renderer.settings().width, height = renderer.settings().height;
         const bool floatColor = renderer.settings().colorFormat == ColorFormat::Rgba32f;
 

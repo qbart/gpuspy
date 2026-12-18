@@ -17,9 +17,9 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 - **Watch anything.** `WATCH(x)` works in vertex, domain, geometry, mesh,
   fragment and compute shaders, in the shaders that trace rays, and in the
   functions they call, on floats, ints, uints, bools and vectors of them.
-- **See the mesh at any step.** A position watched in the vertex shader can be
-  the shape that is drawn: the mesh as it is in local space, in the world, in
-  clip space, wherever the watch is.
+- **See the mesh at every step.** A position watched in the vertex shader is
+  shown as the mesh drawn where it puts it: one picture of the shape after
+  each calculation.
 - **More than two stages.** A hull and a domain shader, a geometry shader, or
   both, between the vertex and the fragment shader; a mesh shader with a task
   shader in their place; rays traced inside a fragment or compute shader, or
@@ -63,25 +63,18 @@ reads the value, and every other watch, at one pixel.
 
 ![A watch of an int in the vertex shader shown as the main picture, with the value under the mouse](docs/window-vertex.png)
 
-Watched after every step, a position can be followed through a vertex shader,
-and the mesh can be drawn where any of those watches puts it. `examples/transforms`
-takes a cube to the screen one transform at a time; **Shape** picks the step
-to look at. These are the six, each seen with the same camera: the cube as the
-mesh has it, scaled, turned, moved into the world, as the camera has it in
-front of itself, and squeezed into the box the screen is cut from.
+A position watched in the vertex shader is shown as a shape: the mesh drawn
+where that watch puts it. `examples/transforms` skews a cube and then squashes
+it, and watches the position after each step, so there is a picture of the
+cube, of the skewed cube and of the squashed one:
 
-![The same mesh drawn where each of six watches puts it: a cube, a flat box, the box turned, moved, far away, and flattened](docs/shapes-transforms.png)
+![A cube, the cube skewed, and the skewed cube squashed](docs/shapes-transforms.png)
 
-The mouse still reads every watch at the point it is over, so the numbers of
-one corner can be read off at every step.
+In the window they are the pictures of the three watches. The selected one can
+be looked around, and the mouse reads where the point under it is after every
+step.
 
-![The window drawing the box as it is after scaling, with the position of the point under the mouse after each transform listed on the right](docs/window-transforms.png)
-
-Watches are grouped by render pass and by shader stage. This project has two
-passes: a compute shader that fills a picture, and a cube that is textured
-with it.
-
-![Two passes in the window: a compute shader drawing a Julia set and the pass that puts it on a cube](docs/window-compute.png)
+![The window with the three shapes in the list on the left, the skewed cube in the middle and the values under the mouse on the right](docs/window-transforms.png)
 
 ## Examples
 
@@ -96,7 +89,7 @@ Each is a folder under [`examples/`](examples) with a project file to open:
 | [vertex](examples/vertex) | [transforms](examples/transforms) | [compute](examples/compute) | [water](examples/water) |
 |:---:|:---:|:---:|:---:|
 | ![vertex](docs/example-vertex.png) | ![transforms](docs/example-transforms.png) | ![compute](docs/example-compute.png) | ![water](docs/example-water.png) |
-| Watches in the vertex shader. | A position watched after every transform, from the mesh to the pixel. | A compute shader whose picture a second pass reads. | Waves on a plane of 300 by 300 segments, with a ripple texture. |
+| Watches in the vertex shader. | A cube skewed, then squashed, with the shape after each step. | A compute shader whose picture a second pass reads. | Waves on a plane of 300 by 300 segments, with a ripple texture. |
 
 | [tessellation](examples/tessellation) | [geometry](examples/geometry) | [meshlets](examples/meshlets) |
 |:---:|:---:|:---:|
@@ -171,9 +164,9 @@ choice is remembered, and `gpuspy run` always uses the project's size.
 every pass that draws a mesh. `"wireframe": true` in the project file does the
 same for `gpuspy run`.
 
-**Shape** is there when the vertex shader (or the domain shader) of the pass
-watches anything: it draws the mesh where one of those watches puts it, see
-[Shapes](#shapes).
+A `float3` or `float4` watched in the vertex shader (or the domain shader) is
+shown as a shape, the mesh drawn where the watch puts it; **Shape** on such a
+watch switches between that and its values, see [Shapes](#shapes).
 
 The camera, the model and every number or colour given in the project file can
 be changed in the right panel (drag, or Ctrl+click to type), and a right-drag
@@ -252,7 +245,7 @@ JSON, with comments allowed. This one is shortened from `examples/water`:
 | `"colorFormat"` | `rgba8`, `rgba8_srgb` or `rgba32f`. | `rgba8_srgb` |
 | `"cull"` | `back`, `front` or `none`. | `back` |
 | `"wireframe"` | `true` draws the edges of the triangles instead of filling them. | `false` |
-| `"shape"` | The name of a watch in the vertex shader: the mesh is drawn where that watch puts it, see [Shapes](#shapes). | Where the shader puts it. |
+| `"shape"` | The name of a watch in the vertex shader: the pass itself draws the mesh where that watch puts it, see [Shapes](#shapes). | Where the shader puts it. |
 | `"meshlets"`, `"groups"` | How the mesh is cut up for a [mesh shader](#mesh-shaders), and how many groups of it a draw starts. | As the mesh shader needs. |
 | `"rayDepth"` | How deep rays go with [shaders that trace rays](#ray-tracing-shaders): 1 when only the ray generation shader traces, 2 when what its rays hit traces more, and so on. | 3, or as deep as the device goes |
 | `"matrixLayout"` | `row` or `column`: how matrices are laid out in the shader's buffers. | `row` |
@@ -293,33 +286,49 @@ prints has a `stage` column.
 
 ## Shapes
 
-A watch shows its values on the mesh as the shader drew it, so six positions
-watched on the way through a vertex shader are six pictures of the same
-outline in different colours. To see the mesh *as it is* at one of them, make
-that watch the shape:
+A watch shows its values on the mesh as the shader drew it, so three positions
+watched on the way through a vertex shader would be three pictures of the same
+outline in different colours. For a position that is rarely what one wants to
+see, so gpuspy also draws the mesh *where the watch puts it*:
 
-```json
-"shape": "2 scaled"
+```slang
+float3 p = input.position;
+WATCH_AS("1 cube", p);        // a picture of the cube
+
+p.x += p.y * deform.skew;
+WATCH_AS("2 skewed", p);      // a picture of the cube, skewed
+
+p.y *= deform.squash;
+WATCH_AS("3 squashed", p);    // a picture of the skewed cube, squashed
 ```
 
-or pick it from **Shape** in the window. The vertex shader runs as it is
-written; each vertex is then put where the watch had it instead of at the
-shader's `SV_Position`, and the result is seen with the pass's camera. The
-colours are still the fragment shader's, and every watch is kept at the pixels
-of the shape, so the mouse reads the values of a point at every step.
+The vertex shader runs as it is written; for the picture of a watch each
+vertex is then put where that watch had it instead of at the shader's
+`SV_Position`, seen with the pass's camera and coloured by the fragment
+shader.
 
-- The watch has to be a `float2`, `float3` or `float4` in the vertex shader,
-  or in the domain shader when there is [tessellation](#tessellation). A
-  `float3` is a point. A `float4` is divided by its w, so a clip position
-  shows as the mesh in normalised device coordinates: what is drawn lies in
-  the box from -1 to 1 across and 0 to 1 deep, y pointing down. A `float2`
-  lies flat at z = 0.
-- What the shape is seen with starts as the pass's camera. A right-drag in the
-  window then looks around the shape and leaves the camera the shader is
-  given where it is, which is what makes it possible to walk around a mesh in
-  view or clip space. Choosing a shape again starts from the pass's camera.
+- **In the window** a `float3` or `float4` watched in the vertex shader has its
+  shape for a picture. **Shape**, above the picture, switches the selected
+  watch to its values and back, and is how a `float2` becomes a shape. While
+  a shape is selected the mouse reads every watch at the point of the shape
+  it is over, and a right-drag looks around the shape without moving the
+  camera the shader is given; a right-drag on any other picture moves that
+  camera, and the view of the shapes with it.
+- **`gpuspy run`** writes `shape_<watch>.png` next to `watch_<watch>.png` for
+  every `float2`, `float3` and `float4` watched in the vertex shader.
+- **`"shape": "2 skewed"`** in the project file makes the pass itself draw
+  that shape: its colour, its watches and what later passes read of it.
+
+What can be a shape:
+
+- A `float2`, `float3` or `float4` watched in the vertex shader, or in the
+  domain shader when there is [tessellation](#tessellation). A `float3` is a
+  point. A `float4` is divided by its w, so a clip position shows as the mesh
+  in normalised device coordinates: what is drawn lies in the box from -1 to
+  1 across and 0 to 1 deep, y pointing down. A `float2` lies flat at z = 0.
 - A vertex for which the watch did not run is left out, with its triangles.
-- Culling, depth and wireframe apply to the shape as they do to the mesh.
+- Culling, depth and wireframe apply to a shape as they do to the mesh.
+- Each shape is one more draw of the mesh every frame.
 - Not for geometry and mesh shaders yet.
 
 ## Meshes
