@@ -39,6 +39,7 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 - [A look around](#a-look-around)
 - [Examples](#examples)
 - [Build](#build)
+- [Releases](#releases)
 - [Start](#start)
 - [The window](#the-window)
 - [Without a window](#without-a-window)
@@ -107,7 +108,7 @@ Needs the Slang SDK (`SLANG_ROOT`), the Vulkan SDK (`VULKAN_SDK`), CMake and
 Ninja. Everything else, including GLFW and Dear ImGui for the window, comes
 with the sources and is compiled in. On Linux the window uses X11 (XWayland on
 a Wayland desktop), on macOS Cocoa, with MoltenVK from the Vulkan SDK as the
-Vulkan driver.
+Vulkan driver, and on Windows Win32.
 
 ```
 make
@@ -121,6 +122,55 @@ builds a release binary in `build-release/` and copies it to `~/bin/gpuspy`
 cmake -S . -B build -G Ninja
 cmake --build build
 ```
+
+## Releases
+
+A tag like `v1.2.3` on GitHub builds gpuspy for three systems, all 64-bit, and
+puts one archive for each on a release of that tag:
+
+| Archive | For | Needs |
+|---|---|---|
+| `gpuspy-<version>-linux-x86_64.tar.gz` | Linux on x86-64 with glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 40. | A Vulkan driver, and X11 or XWayland for the window. |
+| `gpuspy-<version>-windows-x86_64.zip` | Windows on x86-64. | A Vulkan driver, which comes with the graphics driver. |
+| `gpuspy-<version>-macos-arm64.tar.gz` | macOS on Apple Silicon. | Nothing: MoltenVK is in the archive. |
+
+Unpack one anywhere and start `gpuspy` in it:
+
+```
+cd gpuspy-v1.2.3-linux-x86_64
+./gpuspy view examples/transforms/transforms.json
+```
+
+The folder has the program, its `shaders/`, the `examples/`, this README and
+the libraries of the Slang compiler, and can be moved as a whole. No SDK has
+to be installed. `gpuspy --version` says which release it is.
+
+- **macOS** marks what a browser downloads as not to be trusted, and the
+  program is not signed by a developer account. Once, after unpacking:
+  `xattr -dr com.apple.quarantine gpuspy-v1.2.3-macos-arm64`. Slang's library
+  for macOS is built for macOS 26, so an older macOS may not load it. With a
+  Vulkan SDK installed its Vulkan library is used; MoltenVK from the archive
+  is for a Mac without one.
+- **`--validate`** needs the Vulkan validation layer, which is in the Vulkan
+  SDK and not in the archive.
+
+To make a release:
+
+```
+make release VERSION=v1.2.3
+```
+
+tags the commit you are on and pushes it to `main`, with the tag, on every
+remote that `git remote` lists. It refuses while there are changes that are
+not committed or when the tag is already there. On the GitHub remote the tag
+starts `.github/workflows/release.yml`, which runs `scripts/package.sh` on
+Linux, Windows and macOS and then makes the release. Started by hand under
+Actions the workflow only builds, which is the way to try it before a tag.
+
+`make package` (or `scripts/package.sh <version> <folder>`) makes the archive
+for the machine it runs on, the same way: it downloads Slang, the Vulkan
+headers and volk, builds, and starts the packaged program once to see that it
+compiles a shader from where it is.
 
 ## Start
 

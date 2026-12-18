@@ -103,6 +103,19 @@ on anything but a software renderer (llvmpipe) yet.
 - **More shapes** (cylinder, cone, torus) and editing a shape's size and
   segments in the window, which today takes a change to the project file.
 
+## Releases
+
+- **Windows and macOS releases have not been run by anyone yet.** The Linux
+  archive is made and tried the way the workflow does it. The Windows build
+  compiles and links with a cross-compiler but has never been started, and
+  not with Visual Studio's compiler, which the workflow uses. The macOS one
+  is as untried as the workflow itself.
+- **Left out:** a Mac with an Intel processor, Linux and Windows on ARM; a
+  signed and notarised program for macOS; the validation layer in the
+  archive.
+- **Windows as a place to work on gpuspy.** The Makefile and the README's
+  build steps are for Linux and macOS.
+
 ## Looked at and left alone
 
 - **Reducing the statistics a second time on the GPU.** The statistics shader
