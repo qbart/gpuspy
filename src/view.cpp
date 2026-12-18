@@ -1207,6 +1207,8 @@ void Viewer::setPlaying(bool playing, double now) {
 
 void Viewer::keys() {
     ImGuiIO& io = ImGui::GetIO();
+    // Quits from anywhere, also while a number is being typed.
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Q)) glfwSetWindowShouldClose(window_, GLFW_TRUE);
     if (io.WantTextInput) return;
     // The interface scale, like a browser's zoom. These work with nothing
     // loaded too. The change is applied before the next frame starts.
