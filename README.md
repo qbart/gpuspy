@@ -320,6 +320,10 @@ with the pass's camera and coloured by the fragment shader.
 - **`"shape": "2 skewed"`** in the project file makes the pass itself draw
   that shape: its colour, its watches and what later passes read of it.
 - **`gpuspy inspect`** marks them: `(vertex shader, a shape)`.
+- **The order** is written above each shape in the window: `step 2 of 3 ·
+  transforms.slang:45`, the steps being the `WATCH_SHAPE`s of the pass in the
+  order of their lines. The file is the pass's shader, also for a watch in a
+  file that one includes.
 
 Where it works, which is the last shader before the fragment shader:
 

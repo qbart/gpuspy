@@ -364,6 +364,7 @@ std::string clockText() {
 const ImU32 kBad = IM_COL32(255, 96, 220, 255);    // NaN and infinity
 const ImU32 kFired = IM_COL32(255, 170, 60, 255);  // a trigger that fired
 const ImU32 kError = IM_COL32(255, 110, 100, 255);
+const ImU32 kStep = IM_COL32(120, 180, 255, 255);   // which step of its shader a shape is
 
 class Viewer {
 public:
@@ -409,6 +410,7 @@ private:
     void applyWireframe();
     const Image* shapeOf(const Tile& tile) const;
     bool wantsShape(const Tile& tile) const;
+    std::string stepOf(const Tile& tile) const;
     void followShapes();
     void reload(const std::vector<std::string>& changed);
     void renderFrame();
@@ -844,6 +846,26 @@ bool Viewer::wireShown(size_t index) const {
 
 // The picture of the mesh drawn where a tile's watch puts it, if the frame
 // drawn last has one and the watch turned out to be a position.
+// What a WATCH_SHAPE is in the order of its shader: "step 2 of 3  ·
+// transforms.slang:45". The steps of a pass are its WATCH_SHAPEs in the order
+// of their lines; the file is the pass's shader, which is where a watch is
+// unless it is in a file that one includes. Empty for any other picture.
+std::string Viewer::stepOf(const Tile& tile) const {
+    if (!session_ || tile.watch < 0) return {};
+    const SessionPass& pass = session_->passes[tile.pass];
+    const auto& watches = pass.renderer->program().watches;
+    if ((size_t)tile.watch >= watches.size() || !watches[(size_t)tile.watch].shape) return {};
+    const Watch& mine = watches[(size_t)tile.watch];
+    int step = 1, steps = 0;
+    for (size_t i = 0; i < watches.size(); i++) {
+        if (!watches[i].shape) continue;
+        steps++;
+        if (watches[i].line < mine.line || (watches[i].line == mine.line && i < (size_t)tile.watch)) step++;
+    }
+    return "step " + std::to_string(step) + " of " + std::to_string(steps) + "  \xc2\xb7  " +
+           std::filesystem::path(pass.pass->shader).filename().string() + ":" + std::to_string(mine.line);
+}
+
 // Whether a watch is shown as a shape, as far as the choice goes: whether it
 // can be is for shapeOf() and Session::shapesOf() to say.
 bool Viewer::wantsShape(const Tile& tile) const {
@@ -1274,6 +1296,14 @@ void Viewer::tileRow(size_t index) {
     const float thumb = rowHeight - pad * 2;
 
     ImGui::PushID((int)index);
+    // A step of the shader says which one it is, above its picture.
+    const std::string step = stepOf(tile);
+    if (!step.empty()) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + pad);
+        ImGui::PushStyleColor(ImGuiCol_Text, kStep);
+        ImGui::TextUnformatted(step.c_str());
+        ImGui::PopStyleColor();
+    }
     const ImVec2 at = ImGui::GetCursorScreenPos();
     const Tile* current = selected();
     if (ImGui::Selectable("##tile", current == &tile, 0, ImVec2(0, rowHeight))) {
@@ -1522,6 +1552,13 @@ void Viewer::centre() {
         ImGui::AlignTextToFramePadding();
         std::string title = (session_->project.hasPassList ? pass.pass->name + " / " : "") + tile->name;
         ImGui::TextUnformatted(title.c_str());
+        const std::string step = stepOf(*tile);
+        if (!step.empty()) {
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Text, kStep);
+            ImGui::TextUnformatted(step.c_str());
+            ImGui::PopStyleColor();
+        }
         ImGui::SameLine(0, 14 * scale_);
         if (ImGui::Button("Fit")) fit_ = true;
         ImGui::SetItemTooltip("F");
