@@ -1,5 +1,7 @@
 #include "inspect.h"
 
+#include "platform.h"
+
 #include <algorithm>
 #include <cstring>
 
@@ -31,7 +33,7 @@ const uint32_t kMaxSetsInFlight = kMaxStatsSets + (uint32_t)Inspector::kMaxPrevi
 } // namespace
 
 Inspector::Inspector(Gpu& gpu, Compiler& compiler) : gpu_(gpu) {
-    const std::string path = std::string(GPUSPY_SHADER_DIR) + "/gpuspy_inspect.slang";
+    const std::string path = shaderDirectory() + "/gpuspy_inspect.slang";
     std::vector<std::vector<uint32_t>> code =
         compiler.compileCompute(path, {"statsMain", "previewWatchMain", "previewColorMain"});
 

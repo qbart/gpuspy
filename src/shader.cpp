@@ -1,5 +1,7 @@
 #include "shader.h"
 
+#include "platform.h"
+
 #include <slang.h>
 #include <slang-com-ptr.h>
 
@@ -124,7 +126,7 @@ Build build(slang::IGlobalSession* global, const std::string& path, const std::s
     std::vector<std::string> paths;
     paths.push_back(std::filesystem::path(path).parent_path().string());
     for (auto& p : options.searchPaths) paths.push_back(p);
-    paths.push_back(GPUSPY_SHADER_DIR);
+    paths.push_back(shaderDirectory());
     std::vector<const char*> pathPtrs;
     for (auto& p : paths) pathPtrs.push_back(p.c_str());
 

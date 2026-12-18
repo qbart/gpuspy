@@ -43,6 +43,10 @@ struct GpuOptions {
     std::function<bool(VkInstance, VkPhysicalDevice, uint32_t queueFamily)> canPresent;
 };
 
+// Loads the Vulkan library, once: the system's, or on macOS the MoltenVK that
+// a release has in lib/ next to the program when the system has none.
+VkResult loadVulkan();
+
 class Gpu {
 public:
     explicit Gpu(const GpuOptions& options = {});

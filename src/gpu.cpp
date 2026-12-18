@@ -1,10 +1,16 @@
 #include "gpu.h"
 
+#include "platform.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <thread>
+
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 
 namespace gpuspy {
 
@@ -27,8 +33,28 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL onDebugMessage(
     return VK_FALSE;
 }
 
+VkResult loadVulkan() {
+    static bool loaded = false;
+    if (loaded) return VK_SUCCESS;
+    VkResult result = volkInitialize();
+#ifdef __APPLE__
+    // A release brings MoltenVK along for a Mac that has no Vulkan installed.
+    if (result != VK_SUCCESS) {
+        const std::string bundled = (programDirectory() / "lib" / "libMoltenVK.dylib").string();
+        if (void* module = dlopen(bundled.c_str(), RTLD_NOW | RTLD_LOCAL)) {
+            if (void* entry = dlsym(module, "vkGetInstanceProcAddr")) {
+                volkInitializeCustom((PFN_vkGetInstanceProcAddr)entry);
+                result = VK_SUCCESS;
+            }
+        }
+    }
+#endif
+    loaded = result == VK_SUCCESS;
+    return result;
+}
+
 Gpu::Gpu(const GpuOptions& options) {
-    check(volkInitialize(), "loading the Vulkan library");
+    check(loadVulkan(), "loading the Vulkan library");
 
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "gpuspy";

@@ -1,6 +1,7 @@
 #include "view.h"
 
 #include "filewatch.h"
+#include "platform.h"
 
 #include <volk/volk.h>
 
@@ -186,15 +187,10 @@ std::string join(const float* v, uint32_t n, const char* format, const bool* val
 float saneScale(float scale) { return scale >= 0.5f && scale <= 4.0f ? scale : 1.0f; }
 
 // Where the interface scale chosen with Ctrl + and Ctrl - is kept between
-// runs: $XDG_CONFIG_HOME/gpuspy/interface-scale, or under ~/.config.
+// runs: interface-scale in gpuspy's settings folder (see configDirectory()).
 std::filesystem::path scaleFile() {
-    const char* config = getenv("XDG_CONFIG_HOME");
-    const char* home = getenv("HOME");
-    std::filesystem::path base;
-    if (config && *config) base = config;
-    else if (home && *home) base = std::filesystem::path(home) / ".config";
-    else return {};
-    return base / "gpuspy" / "interface-scale";
+    const std::filesystem::path base = configDirectory();
+    return base.empty() ? base : base / "interface-scale";
 }
 
 // Whether pictures are drawn as large as the canvas, see Viewer::fill_. Kept
@@ -371,7 +367,7 @@ public:
     Viewer(Host& host, const ViewOptions& options) : host_(host), options_(options) {
         // GLFW gets the Vulkan library gpuspy itself found rather than
         // looking for one on its own, which on macOS can come out differently.
-        if (volkInitialize() == VK_SUCCESS) glfwInitVulkanLoader(vkGetInstanceProcAddr);
+        if (loadVulkan() == VK_SUCCESS) glfwInitVulkanLoader(vkGetInstanceProcAddr);
         if (!glfwInit()) {
             const char* why = nullptr;
             glfwGetError(&why);

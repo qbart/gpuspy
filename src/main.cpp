@@ -2,6 +2,7 @@
 #include "capture.h"
 #include "gpu.h"
 #include "mesh.h"
+#include "platform.h"
 #include "project.h"
 #include "filewatch.h"
 #include "renderer.h"
@@ -56,7 +57,9 @@ const char* kUsage =
     "                       default comes from the desktop. Ctrl + and Ctrl -\n"
     "                       change it while running and are remembered.\n"
     "      --device <name>  use the Vulkan device whose name contains <name>\n"
-    "      --validate       enable the Vulkan validation layer\n";
+    "      --validate       enable the Vulkan validation layer\n"
+    "  gpuspy --version\n"
+    "      Print which gpuspy this is.\n";
 
 bool endsWith(const std::string& s, const char* suffix) {
     size_t n = strlen(suffix);
@@ -716,6 +719,10 @@ int live(Host& host, const std::string& projectPath, const RunOptions& options) 
 
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
+    if (!args.empty() && (args[0] == "--version" || args[0] == "version")) {
+        printf("gpuspy %s\n", version());
+        return 0;
+    }
     if (args.empty() || args[0] == "--help" || args[0] == "-h") {
         fputs(kUsage, args.empty() ? stderr : stdout);
         return args.empty() ? 1 : 0;
