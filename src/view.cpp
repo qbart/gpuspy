@@ -509,10 +509,10 @@ private:
     // Wireframe: -1 as the project file says, else 0 or 1 for every pass that
     // draws a mesh other than the fullscreen triangle.
     int wire_ = -1;
-    // Shapes: a watch of the vertex shader shown as the mesh drawn where it
-    // puts it, rather than as its values on the mesh as the shader drew it.
-    // By the key of the tile, for those it was chosen for here; a float3 or
-    // a float4 is a shape until told otherwise, a float2 is not.
+    // Shapes: a watch shown as the mesh drawn where it puts it, rather than
+    // as its values on the mesh as the shader drew it. By the key of the
+    // tile, for those it was chosen for here; what the shader declares with
+    // WATCH_SHAPE is a shape until told otherwise, any other watch is not.
     std::map<std::string, bool> shapeChoice_;
     bool fit_ = true;
     float zoom_ = 1;      // window pixels per image pixel
@@ -850,8 +850,8 @@ bool Viewer::wantsShape(const Tile& tile) const {
     if (!session_ || tile.watch < 0) return false;
     auto chosen = shapeChoice_.find(tile.key);
     if (chosen != shapeChoice_.end()) return chosen->second;
-    const SessionPass& pass = session_->passes[tile.pass];
-    return (size_t)tile.watch < pass.frame.watches.size() && pass.frame.watches[(size_t)tile.watch].components >= 3;
+    const auto& watches = session_->passes[tile.pass].renderer->program().watches;
+    return (size_t)tile.watch < watches.size() && watches[(size_t)tile.watch].shape;
 }
 
 const Image* Viewer::shapeOf(const Tile& tile) const {
@@ -882,6 +882,15 @@ void Viewer::followShapes() {
     for (size_t p = 0; p < session_->passes.size(); p++) {
         SessionPass& pass = session_->passes[p];
         const auto& watches = pass.renderer->program().watches;
+        // A picture of its shape for every watch that is shown as one.
+        std::vector<size_t> views;
+        for (auto& tile : tiles_)
+            if (tile.pass == p && wantsShape(tile)) views.push_back((size_t)tile.watch);
+        std::sort(views.begin(), views.end());
+        if (views != pass.shapeViews) {
+            pass.shapeViews = views;
+            needRender_ = true;
+        }
         std::string want = pass.pass->shapeWatch;
         if (current && current->pass == p && wantsShape(*current))
             for (size_t watch : session_->shapesOf(p))
@@ -1546,9 +1555,9 @@ void Viewer::centre() {
                 needRender_ = true;
             }
             ImGui::SetItemTooltip("On: the mesh drawn where this watch puts it, which is the shape the mesh has\n"
-                                  "at that point of the vertex shader, in the fragment shader's colours. A\n"
-                                  "float4 is divided by its w. Right-drag looks around the shape without\n"
-                                  "moving the camera the shader is given.\n"
+                                  "at that point of the shader, in the fragment shader's colours. A float4 is\n"
+                                  "divided by its w. Right-drag looks around the shape without moving the\n"
+                                  "camera the shader is given. WATCH_SHAPE in the shader turns it on from the start.\n"
                                   "Off: the values of the watch, on the mesh as the shader draws it.");
         }
         ImGui::SameLine();

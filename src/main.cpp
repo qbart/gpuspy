@@ -307,8 +307,8 @@ void describe(const ShaderProgram& program, bool gridShown = false) {
 
     printf("\nwatches:\n");
     for (auto& w : program.watches)
-        printf("  line %-5u %s%s   (%s shader)\n", w.line, w.trigger ? "capture if: " : "", w.name.c_str(),
-               w.stage().c_str());
+        printf("  line %-5u %s%s   (%s shader%s)\n", w.line, w.trigger ? "capture if: " : "", w.name.c_str(),
+               w.stage().c_str(), w.shape ? ", a shape" : "");
     if (program.watches.empty()) printf("  (none)\n");
 }
 

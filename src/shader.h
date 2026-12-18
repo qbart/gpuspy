@@ -86,6 +86,11 @@ struct Watch {
     // stage both, a pixel has the fragment shader's value where that ran the
     // watch.
     bool carried = false;
+    // Declared with WATCH_SHAPE: a position, which the mesh is also shown
+    // drawn at. `perVertex` when with WATCH_SHAPE_AT, which says which vertex
+    // of a mesh shader the position is of.
+    bool shape = false;
+    bool perVertex = false;
 
     bool in(Stage stage) const { return stages & (1u << (uint32_t)stage); }
     // Where the watch runs: "vertex", "fragment", "vertex and fragment" (a
@@ -153,7 +158,8 @@ struct ShaderProgram {
     // vertex or a domain shader whose SV_Position gpuspy found.
     bool shapes = false;
     // The number the carrier has for a watch that can be a shape, -1 if it
-    // cannot: not watched in the carrier, or a CAPTURE_IF.
+    // cannot: not watched in the carrier, a CAPTURE_IF, or in a mesh shader
+    // without the vertex it is of (WATCH_SHAPE_AT).
     int shapeSlot(size_t watch) const;
     bool columnMajor = false;
     std::vector<std::string> dependencies; // every source file the shader was built from

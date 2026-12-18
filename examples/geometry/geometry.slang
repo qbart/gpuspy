@@ -77,7 +77,11 @@ void geometryMain(triangle Corner input[3], inout TriangleStream<GeometryOutput>
 
     for (uint i = 0; i < 3; i++)
     {
+        // Two positions as shapes. A vertex takes along what was watched up
+        // to the moment it is appended, so each is where its own corner was.
+        WATCH_SHAPE_AS("as it came", input[i].position);
         float3 position = lerp(input[i].position, centre, burst.shrink * wave) + normal * burst.push * wave;
+        WATCH_SHAPE_AS("pushed out", position);
 
         GeometryOutput output;
         output.clipPosition = mul(scene.viewProj, float4(position, 1.0));

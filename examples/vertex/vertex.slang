@@ -31,8 +31,10 @@ VertexOutput vertexMain(VertexInput input, uint vertexId : SV_VertexID)
     float height = sin(input.position.y * 12.0 - camera.time * 4.0) * 0.06;
     WATCH(height);
 
+    // A position can be watched as a shape: next to its values there is then
+    // a picture of the mesh drawn where it is. See examples/transforms.
     float3 world = mul(camera.model, float4(input.position + input.normal * height, 1.0)).xyz;
-    WATCH(world);
+    WATCH_SHAPE(world);
 
     // Whole numbers and bools are not blended: a triangle shows what its
     // first vertex had.

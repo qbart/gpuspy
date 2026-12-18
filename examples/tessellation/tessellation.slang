@@ -110,7 +110,10 @@ float3 waves(float2 at, float time)
 VertexOutput domainMain(PatchConstants constants, float3 at : SV_DomainLocation,
                         const OutputPatch<ControlPoint, 3> patch)
 {
+    // Two positions as shapes: the mesh as the tessellator cut it, and then
+    // with the waves on it.
     float3 flat = patch[0].position * at.x + patch[1].position * at.y + patch[2].position * at.z;
+    WATCH_SHAPE(flat);
 
     // Watches in the domain shader. What the hull shader decided for the
     // patch arrives here as an input, so this is where to look at it.
@@ -119,6 +122,7 @@ VertexOutput domainMain(PatchConstants constants, float3 at : SV_DomainLocation,
     WATCH_AS("place in the patch", at);
 
     float3 world = flat + waves(flat.xz, scene.time);
+    WATCH_SHAPE_AS("with waves", world);
     float height = world.y;
     WATCH(height);
 

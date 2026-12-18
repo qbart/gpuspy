@@ -116,7 +116,11 @@ void meshMain(in payload Payload sent,
     for (uint v = 0; v < meshlet.vertexCount; v++)
     {
         Vertex vertex = vertices[meshletVertices[meshlet.firstVertex + v]];
+        // Two positions as shapes. A mesh shader says which of its vertices
+        // each is of.
+        WATCH_SHAPE_AT_AS(v, "as the mesh has it", vertex.position);
         float3 world = mul(scene.model, float4(vertex.position + away, 1.0)).xyz;
+        WATCH_SHAPE_AT_AS(v, "moved apart", world);
         outVertices[v].clipPosition = mul(scene.viewProj, float4(world, 1.0));
         outVertices[v].normal       = mul(scene.model, float4(vertex.normal, 0.0)).xyz;
     }

@@ -1,7 +1,7 @@
 // A cube deformed in three steps, one after the other, in one vertex shader.
-// The position is watched after each step, and gpuspy draws the mesh where
-// each of those watches puts it: the pictures of "1 cube", "2 skewed" and
-// "3 squashed" are the cube, the cube skewed, and the skewed cube squashed.
+// The position is watched after each step with WATCH_SHAPE, which has gpuspy
+// draw the mesh where the watch puts it: the pictures of "1 cube", "2 skewed"
+// and "3 squashed" are the cube, the cube skewed, and the skewed cube squashed.
 // Select one to look around it; the mouse reads where the point under it is
 // after every step.
 //   gpuspy view examples/transforms/transforms.json
@@ -38,15 +38,15 @@ VertexOutput vertexMain(VertexInput input)
 {
     // Step 1: the cube as the mesh has it, from -1 to 1.
     float3 p = input.position;
-    WATCH_AS("1 cube", p);
+    WATCH_SHAPE_AS("1 cube", p);
 
     // Step 2: skewed. The higher a point is, the further it goes along x.
     p.x += p.y * deform.skew;
-    WATCH_AS("2 skewed", p);
+    WATCH_SHAPE_AS("2 skewed", p);
 
     // Step 3: squashed. Every height is made smaller.
     p.y *= deform.squash;
-    WATCH_AS("3 squashed", p);
+    WATCH_SHAPE_AS("3 squashed", p);
 
     VertexOutput output;
     output.position = mul(camera.viewProj, float4(p, 1.0));

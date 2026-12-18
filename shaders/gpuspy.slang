@@ -3,6 +3,10 @@
 //   WATCH(albedo);                    // record this value for every pixel
 //   WATCH_AS("lit", albedo * ndotl);  // same, with an explicit name
 //   CAPTURE_IF(any(isnan(color)));    // capture the frame if true for any pixel
+//   WATCH_SHAPE(world);               // a position: also show the mesh drawn there
+//   WATCH_SHAPE_AS("skewed", p);      // same, with an explicit name
+//   WATCH_SHAPE_AT(v, world);         // in a mesh shader: the position of its vertex v
+//   WATCH_SHAPE_AT_AS(v, "skewed", p);
 //
 // gpuspy puts this file in front of the shader it runs, so the shader needs
 // no #include for the macros to work there.
@@ -40,6 +44,10 @@
 #define WATCH(x)
 #define WATCH_AS(name, x)
 #define CAPTURE_IF(cond)
+#define WATCH_SHAPE(x)
+#define WATCH_SHAPE_AS(name, x)
+#define WATCH_SHAPE_AT(vertex, x)
+#define WATCH_SHAPE_AT_AS(vertex, name, x)
 
 #else
 
@@ -180,6 +188,14 @@ void gpuspyStoreVaryings(GpuspyVaryings v)
 // point passes the shader's position through this. A float4 is divided by its
 // w, a float2 lies flat at z = 0; a vertex the watch did not run for is left
 // out, with its triangles.
+float4 gpuspyShapePoint(uint components, float4 value)
+{
+    float4 point = float4(value.xy, components > 2 ? value.z : 0.0, 1.0);
+    if (components == 4) point.xyz /= value.w;
+    return float4(dot(gpuspy_params.shapeRows[0], point), dot(gpuspy_params.shapeRows[1], point),
+                  dot(gpuspy_params.shapeRows[2], point), dot(gpuspy_params.shapeRows[3], point));
+}
+
 float4 gpuspyShapePosition(float4 position)
 {
     uint shape = gpuspy_params.shape;
@@ -189,11 +205,7 @@ float4 gpuspyShapePosition(float4 position)
     uint components = meta & 0xff;
     if (meta == 0) return float4(asfloat(0x7fc00000u));
     if ((meta >> 8) != kGpuspyFloat || components < 2) return position;
-    float4 value = gpuspy_varyings.blended[slot];
-    float4 point = float4(value.xy, components > 2 ? value.z : 0.0, 1.0);
-    if (components == 4) point.xyz /= value.w;
-    return float4(dot(gpuspy_params.shapeRows[0], point), dot(gpuspy_params.shapeRows[1], point),
-                  dot(gpuspy_params.shapeRows[2], point), dot(gpuspy_params.shapeRows[3], point));
+    return gpuspyShapePoint(components, gpuspy_varyings.blended[slot]);
 }
 
 #ifdef GPUSPY_GEOMETRY_STREAMS
@@ -203,35 +215,46 @@ float4 gpuspyShapePosition(float4 position)
 // takes a stream of these, and the shader's own gets one of the streams below
 // in place of the TriangleStream, LineStream or PointStream it asks for (see
 // the end of this file).
+//
+// For a shape, a vertex is put where the watch has it at the moment it is
+// appended. Where the position is in a vertex is for the host to say, which
+// it does by making the shader's vertex type one of these.
+interface IGpuspyPlaced
+{
+    [mutating] void gpuspyPlace();
+};
+
 struct GpuspyCarried<T>
 {
     T              gpuspy_user;
     GpuspyVaryings gpuspy_spy;
 };
 
-GpuspyCarried<T> gpuspyCarry<T>(T vertex)
+GpuspyCarried<T> gpuspyCarry<T : IGpuspyPlaced>(T vertex)
 {
+    T placed = vertex;
+    placed.gpuspyPlace();
     GpuspyCarried<T> carried;
-    carried.gpuspy_user = vertex;
+    carried.gpuspy_user = placed;
     carried.gpuspy_spy  = gpuspy_varyings;
     return carried;
 }
 
-struct GpuspyTriangleStream<T>
+struct GpuspyTriangleStream<T : IGpuspyPlaced>
 {
     TriangleStream<GpuspyCarried<T> > inner;
     [mutating] void Append(T vertex) { inner.Append(gpuspyCarry(vertex)); }
     [mutating] void RestartStrip()   { inner.RestartStrip(); }
 };
 
-struct GpuspyLineStream<T>
+struct GpuspyLineStream<T : IGpuspyPlaced>
 {
     LineStream<GpuspyCarried<T> > inner;
     [mutating] void Append(T vertex) { inner.Append(gpuspyCarry(vertex)); }
     [mutating] void RestartStrip()   { inner.RestartStrip(); }
 };
 
-struct GpuspyPointStream<T>
+struct GpuspyPointStream<T : IGpuspyPlaced>
 {
     PointStream<GpuspyCarried<T> > inner;
     [mutating] void Append(T vertex) { inner.Append(gpuspyCarry(vertex)); }
@@ -254,9 +277,34 @@ void gpuspySetMeshOutputCounts(uint vertices, uint primitives)
     SetMeshOutputCounts(vertices, primitives);
 }
 
+#ifdef GPUSPY_MESH_VERTICES
+
+// For a shape, a mesh shader says which of its vertices a position is of
+// (WATCH_SHAPE_AT). Those of the shape that is being drawn are kept here, and
+// the host's entry point moves the vertices to them once the shader has run.
+static float4 gpuspy_placed[GPUSPY_MESH_VERTICES];
+static bool   gpuspy_isPlaced[GPUSPY_MESH_VERTICES];
+
+void gpuspyPlaceBegin()
+{
+    for (uint i = 0; i < GPUSPY_MESH_VERTICES; i++) gpuspy_isPlaced[i] = false;
+}
+
+#endif // GPUSPY_MESH_VERTICES
+
 #endif // GPUSPY_MESH_WATCHES
 
 #endif // GPUSPY_VERTEX_WATCHES
+
+void gpuspyPlaceVertex(uint keyHash, uint vertex, uint components, float4 value)
+{
+#ifdef GPUSPY_MESH_VERTICES
+    uint slot = gpuspyVertexSlotOf(keyHash);
+    if (gpuspy_params.shape == 0 || slot + 1 != gpuspy_params.shape || vertex >= GPUSPY_MESH_VERTICES) return;
+    gpuspy_placed[vertex]   = gpuspyShapePoint(components, value);
+    gpuspy_isPlaced[vertex] = true;
+#endif
+}
 
 void gpuspyStoreVertex(uint keyHash, uint meta, float4 value)
 {
@@ -317,6 +365,17 @@ void gpuspyWatch(uint k, uint3  v) { gpuspyStore(k, kGpuspyUint, 3, float4(v, 0)
 void gpuspyWatch(uint k, uint4  v) { gpuspyStore(k, kGpuspyUint, 4, float4(v)); }
 void gpuspyWatch(uint k, bool   v) { gpuspyStore(k, kGpuspyBool, 1, float4(v ? 1.0 : 0.0, 0, 0, 0)); }
 
+// A position: watched like any value, and marked for the host as something
+// the mesh can be drawn at.
+void gpuspyWatchShape(uint k, float2 v) { gpuspyWatch(k, v); }
+void gpuspyWatchShape(uint k, float3 v) { gpuspyWatch(k, v); }
+void gpuspyWatchShape(uint k, float4 v) { gpuspyWatch(k, v); }
+
+// The same from a mesh shader, which says which of its vertices it is of.
+void gpuspyWatchShapeAt(uint k, uint vertex, float2 v) { gpuspyWatch(k, v); gpuspyPlaceVertex(k, vertex, 2, float4(v, 0, 0)); }
+void gpuspyWatchShapeAt(uint k, uint vertex, float3 v) { gpuspyWatch(k, v); gpuspyPlaceVertex(k, vertex, 3, float4(v, 0)); }
+void gpuspyWatchShapeAt(uint k, uint vertex, float4 v) { gpuspyWatch(k, v); gpuspyPlaceVertex(k, vertex, 4, v); }
+
 void gpuspyTrigger(uint k, bool v) { gpuspyStore(k, kGpuspyTrigger, 1, float4(v ? 1.0 : 0.0, 0, 0, 0)); }
 
 // Keys are strings of the form "<kind>|<line>|<name>". Slang hashes them at
@@ -328,6 +387,12 @@ void gpuspyTrigger(uint k, bool v) { gpuspyStore(k, kGpuspyTrigger, 1, float4(v 
 #define WATCH(x)          gpuspyWatch(getStringHash(GPUSPY_KEY(watch, __LINE__, x)), x)
 #define WATCH_AS(name, x) gpuspyWatch(getStringHash(GPUSPY_KEY(named, __LINE__, name)), x)
 #define CAPTURE_IF(cond)  gpuspyTrigger(getStringHash(GPUSPY_KEY(trigger, __LINE__, cond)), cond)
+#define WATCH_SHAPE(x)          gpuspyWatchShape(getStringHash(GPUSPY_KEY(shape, __LINE__, x)), x)
+#define WATCH_SHAPE_AS(name, x) gpuspyWatchShape(getStringHash(GPUSPY_KEY(shapenamed, __LINE__, name)), x)
+#define WATCH_SHAPE_AT(vertex, x) \
+    gpuspyWatchShapeAt(getStringHash(GPUSPY_KEY(shapeat, __LINE__, x)), vertex, x)
+#define WATCH_SHAPE_AT_AS(vertex, name, x) \
+    gpuspyWatchShapeAt(getStringHash(GPUSPY_KEY(shapeatnamed, __LINE__, name)), vertex, x)
 
 #endif // GPUSPY
 #endif // GPUSPY_SLANG

@@ -434,6 +434,19 @@ std::string positionIn(slang::VariableLayoutReflection* var, const std::string& 
     return {};
 }
 
+// The same among the fields of what a stream or a mesh shader's vertices are
+// made of, written as it is reached from one of them: "position".
+std::string positionAmong(slang::TypeLayoutReflection* element) {
+    if (!element || element->getKind() != slang::TypeReflection::Kind::Struct) return {};
+    for (unsigned i = 0; i < element->getFieldCount(); i++) {
+        auto* field = element->getFieldByIndex(i);
+        if (!field->getName()) continue;
+        const std::string found = positionIn(field, field->getName());
+        if (!found.empty()) return found;
+    }
+    return {};
+}
+
 Signature signatureOf(slang::EntryPointReflection* entry, const std::string& path) {
     auto* function = entry->getFunction();
     Signature out;
@@ -567,14 +580,14 @@ std::string carrierWrapper(const Signature& vertex, const std::string& attribute
 // watches along and hands the shader's own a stream that fills them in (see
 // gpuspy.slang). `primitive` is what the shader takes ("triangle").
 std::string geometryWrapper(slang::EntryPointReflection* entry, const std::string& path,
-                            const std::string& primitive, uint32_t maxVertices, uint32_t invocations) {
+                            const std::string& primitive, uint32_t maxVertices, uint32_t invocations, bool& shapes) {
     using Kind = slang::TypeReflection::Kind;
     const std::string name = entry->getName() ? entry->getName() : "";
     auto fail = [&](const std::string& what) {
         return CompileError(path + ": a watch in the geometry shader needs gpuspy to call '" + name +
                             "' from an entry point of its own, and it cannot write that: " + what);
     };
-    std::string parameters, arguments, stream, flavour, element;
+    std::string parameters, arguments, stream, flavour, element, position;
     for (unsigned i = 0; i < entry->getParameterCount(); i++) {
         auto* layout = entry->getParameterByIndex(i);
         auto* variable = layout->getVariable();
@@ -594,6 +607,7 @@ std::string geometryWrapper(slang::EntryPointReflection* entry, const std::strin
             element = typeName.substr(open + 1, close - open - 1);
             parameters += "inout " + flavour + "<GpuspyCarried<" + element + " > > " + parameter;
             arguments += "gpuspy_stream";
+            position = positionAmong(layout->getTypeLayout()->getElementTypeLayout());
         } else if (type->getKind() == Kind::Array && layout->getCategory() == slang::ParameterCategory::VaryingInput) {
             // The vertices of the primitive: "triangle VertexOutput input[3]".
             parameters += primitive + " " + fullName(type->getElementType()) + " " + parameter + "[" +
@@ -606,6 +620,12 @@ std::string geometryWrapper(slang::EntryPointReflection* entry, const std::strin
     }
     if (stream.empty()) throw fail("it has no stream to append vertices to");
     std::string out = "#undef TriangleStream\n#undef LineStream\n#undef PointStream\n";
+    // A shape: each vertex is put where the watch has it as it is appended
+    // (see IGpuspyPlaced in gpuspy.slang).
+    shapes = !position.empty();
+    out += "extension " + element + " : IGpuspyPlaced\n{\n    [mutating] void gpuspyPlace()\n    {\n";
+    if (shapes) out += "        this." + position + " = gpuspyShapePosition(this." + position + ");\n";
+    out += "    }\n}\n\n";
     out += "[shader(\"geometry\")]\n[maxvertexcount(" + std::to_string(maxVertices) + ")]\n";
     if (invocations > 1) out += "[instance(" + std::to_string(invocations) + ")]\n";
     out += std::string("void ") + kGeometryWrapper + "(" + parameters + ")\n{\n    gpuspyVertexBegin();\n";
@@ -620,14 +640,14 @@ std::string geometryWrapper(slang::EntryPointReflection* entry, const std::strin
 // `maxPrimitives` are the mesh shader's own.
 std::string meshWrappers(slang::EntryPointReflection* entry, const std::string& path, const std::string& source,
                          const Signature& fragment, uint32_t watches, uint32_t location, const std::string& topology,
-                         const uint32_t threads[3], uint32_t maxPrimitives) {
+                         const uint32_t threads[3], uint32_t maxPrimitives, bool place, bool& shapes) {
     using Kind = slang::TypeReflection::Kind;
     const std::string name = entry->getName() ? entry->getName() : "";
     auto fail = [&](const std::string& what) {
         return CompileError(path + ": a watch in the mesh shader needs gpuspy to call '" + name +
                             "' from an entry point of its own, and it cannot write that: " + what);
     };
-    std::string parameters, arguments;
+    std::string parameters, arguments, placed;
     for (unsigned i = 0; i < entry->getParameterCount(); i++) {
         auto* layout = entry->getParameterByIndex(i);
         auto* variable = layout->getVariable();
@@ -635,6 +655,11 @@ std::string meshWrappers(slang::EntryPointReflection* entry, const std::string& 
         const std::string parameter = variable && variable->getName() ? variable->getName() : "";
         const std::string typeName = fullName(type);
         if (parameter.empty() || typeName.empty()) throw fail("parameter " + std::to_string(i + 1) + " has no name or type");
+        // Where a vertex has its position: "outVertices[gpuspy_i].clipPosition".
+        if (type->getKind() == Kind::MeshOutput && typeName.rfind("OutputVertices", 0) == 0) {
+            const std::string position = positionAmong(layout->getTypeLayout()->getElementTypeLayout());
+            if (!position.empty()) placed = parameter + "[gpuspy_i]." + position;
+        }
         // What a task shader sent is the one thing a mesh shader is handed.
         if (type->getKind() != Kind::MeshOutput && layout->getCategory() == slang::ParameterCategory::VaryingInput) {
             parameters += "in payload " + typeName + " " + parameter + ", ";
@@ -682,7 +707,15 @@ std::string meshWrappers(slang::EntryPointReflection* entry, const std::string& 
            std::to_string(threads[1]) + ", " + std::to_string(threads[2]) + ")]\n";
     out += std::string("void ") + kMeshWrapper + "(" + parameters + at + "OutputPrimitives<GpuspyPrimitive, " +
            std::to_string(maxPrimitives) + "> gpuspy_out)\n{\n    gpuspyVertexBegin();\n    gpuspy_primitives = 0;\n";
-    out += "    " + name + "(" + arguments + ");\n    GpuspyPrimitive gpuspy_carried;\n" + pack;
+    // A shape: the vertices the shader gave a position of (WATCH_SHAPE_AT)
+    // are moved there once it has run.
+    shapes = place && !placed.empty();
+    if (shapes) out += "    gpuspyPlaceBegin();\n";
+    out += "    " + name + "(" + arguments + ");\n";
+    if (shapes)
+        out += "    for (uint gpuspy_i = 0; gpuspy_i < GPUSPY_MESH_VERTICES; gpuspy_i++)\n"
+               "        if (gpuspy_isPlaced[gpuspy_i]) " + placed + " = gpuspy_placed[gpuspy_i];\n";
+    out += "    GpuspyPrimitive gpuspy_carried;\n" + pack;
     out += "    for (uint gpuspy_i = 0; gpuspy_i < gpuspy_primitives; gpuspy_i++) gpuspy_out[gpuspy_i] = gpuspy_carried;\n}\n\n";
 
     out += std::string("[shader(\"fragment\")]\n") + fragment.result + " " + kFragmentWrapper + "(" + fragment.parameters +
@@ -768,10 +801,17 @@ bool parseWatchKey(const std::string& key, Watch& w) {
     if (b == std::string::npos) return false;
     std::string kind = key.substr(0, a);
     std::string line = key.substr(a + 1, b - a - 1);
-    if (kind != "watch" && kind != "named" && kind != "trigger") return false;
+    const bool named = kind == "named" || kind == "shapenamed" || kind == "shapeatnamed";
+    w.perVertex = kind == "shapeat" || kind == "shapeatnamed";
+    w.shape = w.perVertex || kind == "shape" || kind == "shapenamed";
+    if (kind != "watch" && kind != "trigger" && !named && !w.shape) return false;
     if (line.empty() || line.find_first_not_of("0123456789") != std::string::npos) return false;
     w.name = key.substr(b + 1);
-    if (kind == "named" && w.name.size() >= 2 && w.name.front() == '"' && w.name.back() == '"')
+    // A name that was not the first argument of its macro comes with the
+    // space that followed the comma.
+    while (!w.name.empty() && w.name.front() == ' ') w.name.erase(0, 1);
+    while (!w.name.empty() && w.name.back() == ' ') w.name.pop_back();
+    if (named && w.name.size() >= 2 && w.name.front() == '"' && w.name.back() == '"')
         w.name = w.name.substr(1, w.name.size() - 2);
     w.line = (uint32_t)std::stoul(line);
     w.trigger = kind == "trigger";
@@ -969,6 +1009,7 @@ uint32_t ShaderProgram::hitGroup(const std::string& closest, const std::string& 
 
 int ShaderProgram::shapeSlot(size_t watch) const {
     if (!shapes || watch >= watches.size() || !watches[watch].carried || watches[watch].trigger) return -1;
+    if (carrier == Stage::Mesh && !watches[watch].perVertex) return -1;
     int slot = 0;
     for (size_t i = 0; i < watch; i++) slot += watches[i].carried;
     return slot;
@@ -988,6 +1029,9 @@ ShaderProgram Compiler::compile(const std::string& path, const CompileOptions& o
         // Slang reports a watch in a stage that cannot have one in terms of
         // the helper functions; say what it means for the user.
         std::string message = e.what();
+        if (message.find("gpuspyWatchShape") != std::string::npos)
+            message += "\ngpuspy: WATCH_SHAPE and WATCH_SHAPE_AS take a float2, float3 or float4; WATCH_SHAPE_AT and "
+                       "WATCH_SHAPE_AT_AS take the number of a vertex first, then one of those.";
         if (message.find("gpuspyFragCoord") != std::string::npos || message.find("gpuspyThreadId") != std::string::npos)
             message += "\ngpuspy: WATCH, WATCH_AS and CAPTURE_IF can only be used in a vertex, domain, geometry, mesh, "
                        "fragment or compute shader, or one that traces rays (and functions it calls).";
@@ -1167,11 +1211,15 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
             uint32_t carried = 0;
             for (auto& w : out.watches) carried += w.carried;
             if (meshed) {
+                bool place = false;
+                for (auto& w : out.watches) place = place || (w.carried && w.perVertex);
                 wrappers = kWrapperBanner + meshWrappers(carrier, path, source, fragment, carried, wrapperLocation,
-                                                         meshTopology, meshThreads, out.meshPrimitives);
+                                                         meshTopology, meshThreads, out.meshPrimitives, place,
+                                                         out.shapes);
             } else {
                 if (geometry)
-                    wrappers = geometryWrapper(carrier, path, out.geometryInput, out.geometryVertices, geometryInvocations);
+                    wrappers = geometryWrapper(carrier, path, out.geometryInput, out.geometryVertices,
+                                               geometryInvocations, out.shapes);
                 else {
                     const Signature signature = signatureOf(carrier, path);
                     out.shapes = !signature.position.empty();
@@ -1243,6 +1291,8 @@ static ShaderProgram compileProgram(slang::IGlobalSession* global, const std::st
         macros.push_back({"GPUSPY_VERTEX_LAYER_TABLE", layers + "0xffffffffu)"});
         if (out.carrier == Stage::Geometry) macros.push_back({"GPUSPY_GEOMETRY_STREAMS", "1"});
         if (out.carrier == Stage::Mesh) macros.push_back({"GPUSPY_MESH_WATCHES", "1"});
+        if (out.carrier == Stage::Mesh && out.shapes)
+            macros.push_back({"GPUSPY_MESH_VERTICES", std::to_string(out.meshVertices)});
     }
     Build b = wrappers.empty()
                   ? build(global, path, source, options, macros)

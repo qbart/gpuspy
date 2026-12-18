@@ -17,9 +17,9 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 - **Watch anything.** `WATCH(x)` works in vertex, domain, geometry, mesh,
   fragment and compute shaders, in the shaders that trace rays, and in the
   functions they call, on floats, ints, uints, bools and vectors of them.
-- **See the mesh at every step.** A position watched in the vertex shader is
+- **See the mesh at every step.** A position watched with `WATCH_SHAPE` is
   shown as the mesh drawn where it puts it: one picture of the shape after
-  each calculation.
+  each calculation, in vertex, domain, geometry and mesh shaders.
 - **More than two stages.** A hull and a domain shader, a geometry shader, or
   both, between the vertex and the fragment shader; a mesh shader with a task
   shader in their place; rays traced inside a fragment or compute shader, or
@@ -63,7 +63,7 @@ reads the value, and every other watch, at one pixel.
 
 ![A watch of an int in the vertex shader shown as the main picture, with the value under the mouse](docs/window-vertex.png)
 
-A position watched in the vertex shader is shown as a shape: the mesh drawn
+A position watched with `WATCH_SHAPE` is shown as a shape: the mesh drawn
 where that watch puts it. `examples/transforms` skews a cube and then squashes
 it, and watches the position after each step, so there is a picture of the
 cube, of the skewed cube and of the squashed one:
@@ -164,9 +164,9 @@ choice is remembered, and `gpuspy run` always uses the project's size.
 every pass that draws a mesh. `"wireframe": true` in the project file does the
 same for `gpuspy run`.
 
-A `float3` or `float4` watched in the vertex shader (or the domain shader) is
-shown as a shape, the mesh drawn where the watch puts it; **Shape** on such a
-watch switches between that and its values, see [Shapes](#shapes).
+A position watched with `WATCH_SHAPE` is shown as a shape, the mesh drawn
+where the watch puts it; **Shape** switches such a watch between that and its
+values, and can make a shape of another watch, see [Shapes](#shapes).
 
 The camera, the model and every number or colour given in the project file can
 be changed in the right panel (drag, or Ctrl+click to type), and a right-drag
@@ -245,7 +245,7 @@ JSON, with comments allowed. This one is shortened from `examples/water`:
 | `"colorFormat"` | `rgba8`, `rgba8_srgb` or `rgba32f`. | `rgba8_srgb` |
 | `"cull"` | `back`, `front` or `none`. | `back` |
 | `"wireframe"` | `true` draws the edges of the triangles instead of filling them. | `false` |
-| `"shape"` | The name of a watch in the vertex shader: the pass itself draws the mesh where that watch puts it, see [Shapes](#shapes). | Where the shader puts it. |
+| `"shape"` | The name of a watch: the pass itself draws the mesh where that watch puts it, see [Shapes](#shapes). | Where the shader puts it. |
 | `"meshlets"`, `"groups"` | How the mesh is cut up for a [mesh shader](#mesh-shaders), and how many groups of it a draw starts. | As the mesh shader needs. |
 | `"rayDepth"` | How deep rays go with [shaders that trace rays](#ray-tracing-shaders): 1 when only the ray generation shader traces, 2 when what its rays hit traces more, and so on. | 3, or as deep as the device goes |
 | `"matrixLayout"` | `row` or `column`: how matrices are laid out in the shader's buffers. | `row` |
@@ -256,7 +256,8 @@ JSON, with comments allowed. This one is shortened from `examples/water`:
 
 ## Watches
 
-`WATCH(x)`, `WATCH_AS("name", x)` and `CAPTURE_IF(condition)` work in the
+`WATCH(x)`, `WATCH_AS("name", x)` and `CAPTURE_IF(condition)` (and
+`WATCH_SHAPE` for positions, see [Shapes](#shapes)) work in the
 fragment shader, in the vertex shader, in the domain shader, in the geometry
 shader, in a compute shader and in the functions they call, on floats, ints, uints and bools and
 vectors of them.
@@ -288,48 +289,68 @@ prints has a `stage` column.
 
 A watch shows its values on the mesh as the shader drew it, so three positions
 watched on the way through a vertex shader would be three pictures of the same
-outline in different colours. For a position that is rarely what one wants to
-see, so gpuspy also draws the mesh *where the watch puts it*:
+outline in different colours. `WATCH_SHAPE` says that a value is a position,
+and gpuspy then also draws the mesh *where the watch puts it*:
 
 ```slang
 float3 p = input.position;
-WATCH_AS("1 cube", p);        // a picture of the cube
+WATCH_SHAPE_AS("1 cube", p);        // a picture of the cube
 
 p.x += p.y * deform.skew;
-WATCH_AS("2 skewed", p);      // a picture of the cube, skewed
+WATCH_SHAPE_AS("2 skewed", p);      // a picture of the cube, skewed
 
 p.y *= deform.squash;
-WATCH_AS("3 squashed", p);    // a picture of the skewed cube, squashed
+WATCH_SHAPE_AS("3 squashed", p);    // a picture of the skewed cube, squashed
 ```
 
-The vertex shader runs as it is written; for the picture of a watch each
-vertex is then put where that watch had it instead of at the shader's
-`SV_Position`, seen with the pass's camera and coloured by the fragment
-shader.
+`WATCH_SHAPE(x)` and `WATCH_SHAPE_AS("name", x)` take a `float2`, `float3` or
+`float4` and are watches like `WATCH` and `WATCH_AS` in every other way. The
+shader runs as it is written; for the picture of a shape each vertex is then
+put where that watch had it instead of at the shader's `SV_Position`, seen
+with the pass's camera and coloured by the fragment shader.
 
-- **In the window** a `float3` or `float4` watched in the vertex shader has its
-  shape for a picture. **Shape**, above the picture, switches the selected
-  watch to its values and back, and is how a `float2` becomes a shape. While
-  a shape is selected the mouse reads every watch at the point of the shape
-  it is over, and a right-drag looks around the shape without moving the
-  camera the shader is given; a right-drag on any other picture moves that
-  camera, and the view of the shapes with it.
-- **`gpuspy run`** writes `shape_<watch>.png` next to `watch_<watch>.png` for
-  every `float2`, `float3` and `float4` watched in the vertex shader.
+- **In the window** the picture of such a watch is its shape. **Shape**, above
+  the picture, switches the selected watch to its values and back, and makes
+  a shape of a `float2`, `float3` or `float4` that was watched with plain
+  `WATCH`. While a shape is selected the mouse reads every watch at the point
+  of the shape it is over, and a right-drag looks around the shape without
+  moving the camera the shader is given; a right-drag on any other picture
+  moves that camera, and the view of the shapes with it.
+- **`gpuspy run`** writes `shape_<watch>.png` next to `watch_<watch>.png`.
 - **`"shape": "2 skewed"`** in the project file makes the pass itself draw
   that shape: its colour, its watches and what later passes read of it.
+- **`gpuspy inspect`** marks them: `(vertex shader, a shape)`.
 
-What can be a shape:
+Where it works, which is the last shader before the fragment shader:
 
-- A `float2`, `float3` or `float4` watched in the vertex shader, or in the
-  domain shader when there is [tessellation](#tessellation). A `float3` is a
-  point. A `float4` is divided by its w, so a clip position shows as the mesh
-  in normalised device coordinates: what is drawn lies in the box from -1 to
-  1 across and 0 to 1 deep, y pointing down. A `float2` lies flat at z = 0.
+| In | The mesh is drawn | Example |
+|---|---|---|
+| a vertex shader | with each vertex where the watch had it. | [transforms](examples/transforms), [vertex](examples/vertex) |
+| a domain shader | the same, for the vertices the tessellator made. | [tessellation](examples/tessellation) |
+| a geometry shader | with each vertex where the watch had it when the vertex was appended. | [geometry](examples/geometry) |
+| a mesh shader | with the vertices it names: `WATCH_SHAPE_AT(v, x)` and `WATCH_SHAPE_AT_AS(v, "name", x)` say that `x` is the position of the shader's vertex number `v`. | [meshlets](examples/meshlets) |
+
+```slang
+for (uint v = 0; v < meshlet.vertexCount; v++)
+{
+    float3 world = ...;
+    WATCH_SHAPE_AT(v, world);                 // the position of outVertices[v]
+    outVertices[v].clipPosition = mul(scene.viewProj, float4(world, 1.0));
+}
+```
+
+- A `float3` is a point. A `float4` is divided by its w, so a clip position
+  shows as the mesh in normalised device coordinates: what is drawn lies in
+  the box from -1 to 1 across and 0 to 1 deep, y pointing down. A `float2`
+  lies flat at z = 0.
 - A vertex for which the watch did not run is left out, with its triangles.
+  In a mesh shader it stays where the shader put it.
+- In a mesh shader the values of a `WATCH_SHAPE_AT` are kept for each run of
+  the shader like those of any watch there; only the shape is for each vertex.
+- In a fragment or compute shader, or a shader that traces rays, there is no
+  mesh to draw: `WATCH_SHAPE` is a plain watch there, and gpuspy says so.
 - Culling, depth and wireframe apply to a shape as they do to the mesh.
 - Each shape is one more draw of the mesh every frame.
-- Not for geometry and mesh shaders yet.
 
 ## Meshes
 
@@ -475,6 +496,8 @@ window to see the triangles.
   hull shader of a tessellated shader they do not yet, and gpuspy says so;
   the domain shader gets the control points and the patch constants as
   inputs, so what the hull shader decided can be watched there.
+- A position watched with `WATCH_SHAPE` in the domain shader gets a picture
+  of the tessellated mesh drawn there, see [Shapes](#shapes).
 - The device has to support tessellation. MoltenVK on macOS is expected to.
 
 ## Geometry shaders
@@ -512,6 +535,9 @@ void geometryMain(triangle Corner input[3], inout TriangleStream<GeometryOutput>
 - Watches work in the geometry and the fragment shader. In the stages before
   a geometry shader they do not yet, and gpuspy says so; the geometry shader
   gets the vertices as inputs, so what they hold can be watched there.
+- A position watched with `WATCH_SHAPE` gets a picture of what the geometry
+  shader appends, each vertex where the watch had it then, see
+  [Shapes](#shapes).
 - The device has to have geometry shaders. Metal has none, so MoltenVK on
   macOS cannot run these.
 
@@ -575,6 +601,8 @@ void meshMain(in payload Payload sent,   // or uint3 id : SV_DispatchThreadID, w
   is the same for the whole meshlet is the thing to watch: its number, its
   sizes, what the task shader sent. For a value of each vertex, give it to
   the fragment shader and watch it there.
+- `WATCH_SHAPE_AT(v, x)` says that `x` is the position of vertex `v`, and
+  gets a picture of the meshlets drawn there, see [Shapes](#shapes).
 - A watch in the task shader does not work yet, and gpuspy says so. What the
   task shader decided can be sent along in the payload and watched in the
   mesh shader; of a meshlet that was left out there is nothing to show.

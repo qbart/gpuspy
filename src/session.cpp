@@ -495,6 +495,28 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
                     say("note    the %s shader has no RWTexture2D to write to, so the pass's picture "
                         "stays the clear colour", program.traced() ? "ray generation" : "compute");
             }
+            // What WATCH_SHAPE marks gets a picture of the mesh drawn there,
+            // where gpuspy can make one.
+            for (size_t w = 0; w < program.watches.size(); w++) {
+                const Watch& watch = program.watches[w];
+                if (!watch.shape) continue;
+                if (program.shapeSlot(w) >= 0) {
+                    state.shapeViews.push_back(w);
+                    continue;
+                }
+                std::string why;
+                if (program.grid() || !watch.carried)
+                    why = "it is in the " + watch.stage() + " shader, and a shape is a position watched in the last "
+                          "shader before the fragment shader" +
+                          (program.grid() ? std::string() : " (here the " + std::string(stageName(program.carrier)) + " shader)");
+                else if (program.carrier == Stage::Mesh && !watch.perVertex)
+                    why = "a mesh shader has to say which of its vertices a position is of: WATCH_SHAPE_AT(vertex, x)";
+                else
+                    why = "gpuspy did not find where the " + std::string(stageName(program.carrier)) +
+                          " shader hands over its SV_Position";
+                say("note    WATCH_SHAPE '%s' is watched like any value, but cannot be shown as a shape: %s",
+                    watch.name.c_str(), why.c_str());
+            }
             if (!pass.shapeWatch.empty()) {
                 setShape(index, pass.shapeWatch);
                 say("shape   the mesh is drawn where the watch '%s' puts it", pass.shapeWatch.c_str());
@@ -636,11 +658,13 @@ void Session::setShape(size_t pass, const std::string& watch) {
         if (known.trigger) throw std::runtime_error(asked + " is a CAPTURE_IF, not a position");
         if (program.grid() || !known.carried)
             throw std::runtime_error(asked + " is watched in the " + known.stage() + " shader; a shape is a position "
-                                     "watched in the vertex shader, or in the domain shader when there is one" +
+                                     "watched in the last shader before the fragment shader" +
                                      (can.empty() ? "" : " (here: " + can + ")"));
-        throw std::runtime_error(asked + ": gpuspy can draw the mesh where a watch puts it for a vertex or a domain "
-                                 "shader that returns its SV_Position, not for a " + stageName(program.carrier) +
-                                 " shader");
+        if (program.carrier == Stage::Mesh && !known.perVertex)
+            throw std::runtime_error(asked + ": a mesh shader has to say which of its vertices a position is of, with "
+                                     "WATCH_SHAPE_AT(vertex, x) in place of the watch");
+        throw std::runtime_error(asked + ": gpuspy did not find where the " + stageName(program.carrier) +
+                                 " shader hands over its SV_Position");
     }
     throw std::runtime_error(asked + ": the shader has no watch of that name" +
                              (can.empty() ? "" : "; the " + std::string(stageName(program.carrier)) +
@@ -688,7 +712,10 @@ std::string Session::render(uint32_t frame, const std::function<void(VkCommandBu
             if (shapePictures) {
                 const std::vector<double> viewProj = viewProjOf(state.pass->shapeCamera, state.pass->render.width,
                                                                 state.pass->render.height);
-                std::vector<size_t> wanted = shapesOf((size_t)(&state - passes.data()));
+                std::vector<size_t> wanted;
+                for (size_t watch : shapesOf((size_t)(&state - passes.data())))
+                    if (std::find(state.shapeViews.begin(), state.shapeViews.end(), watch) != state.shapeViews.end())
+                        wanted.push_back(watch);
                 // With the frame itself drawn as a shape, one more picture
                 // shows what the shader makes of the mesh.
                 if (state.shape >= 0) wanted.push_back(Renderer::kAsDrawn);

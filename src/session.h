@@ -104,6 +104,10 @@ struct SessionPass {
     // The watch whose value the mesh is drawn at, as a place in the program's
     // list; -1 where the shader puts it. Changed with Session::setShape().
     int shape = -1;
+    // The watches a picture of the mesh drawn there is made of with every
+    // frame, when the session makes those (Session::shapePictures): the ones
+    // declared with WATCH_SHAPE, until somebody says otherwise.
+    std::vector<size_t> shapeViews;
     // Set by a frame that showed the shape's watch not to be a position, in
     // which case the mesh was drawn where the shader puts it after all.
     std::string shapeProblem;
@@ -157,10 +161,10 @@ public:
     // watch the last frame showed to be something else than a float2, float3
     // or float4 is left out.
     std::vector<size_t> shapesOf(size_t pass) const;
-    // Has every pass draw, next to each frame, its mesh where each of those
-    // watches puts it: Renderer::shapeViewImage() on the GPU, and
-    // Frame::shapes when the frame is brought to the CPU. Each is seen with
-    // the pass's `shapeCamera`.
+    // Has every pass draw, next to each frame, its mesh where each of the
+    // watches in its `shapeViews` puts it: Renderer::shapeViewImage() on the
+    // GPU, and Frame::shapes when the frame is brought to the CPU. Each is
+    // seen with the pass's `shapeCamera`.
     bool shapePictures = false;
     // Draws the mesh of a pass where the watch of that name puts it, from the
     // next frame on; "" for where the shader does. Throws std::runtime_error
