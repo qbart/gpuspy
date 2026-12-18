@@ -59,6 +59,14 @@ reads the value, and every other watch, at one pixel.
 
 ![A watch of an int in the vertex shader shown as the main picture, with the value under the mouse](docs/window-vertex.png)
 
+Watched after every step, a value can be followed through a shader. In
+`examples/transforms` that is a position on its way from the mesh to the
+screen: the point of the box under the mouse as the mesh has it, then scaled,
+turned, moved into the world, seen from the camera and projected, and at the
+end the pixel it lands on, which is the one the mouse is over.
+
+![A box in the window, with the position of the point under the mouse after each transform listed on the right](docs/window-transforms.png)
+
 Watches are grouped by render pass and by shader stage. This project has two
 passes: a compute shader that fills a picture, and a cube that is textured
 with it.
@@ -75,10 +83,10 @@ Each is a folder under [`examples/`](examples) with a project file to open:
 | ![mesh](docs/example-mesh.png) | ![pulse](docs/example-pulse.png) | ![passes](docs/example-passes.png) | ![inputs](docs/example-inputs.png) |
 | A lit, textured sphere: the place to start. | An animation with a `CAPTURE_IF`. | Two passes: a scene, then an outline from its colour and depth. | Formulas, hex colours and gradients as inputs. |
 
-| [vertex](examples/vertex) | [compute](examples/compute) | [water](examples/water) |
-|:---:|:---:|:---:|
-| ![vertex](docs/example-vertex.png) | ![compute](docs/example-compute.png) | ![water](docs/example-water.png) |
-| Watches in the vertex shader. | A compute shader whose picture a second pass reads. | Waves on a plane of 300 by 300 segments, with a ripple texture. |
+| [vertex](examples/vertex) | [transforms](examples/transforms) | [compute](examples/compute) | [water](examples/water) |
+|:---:|:---:|:---:|:---:|
+| ![vertex](docs/example-vertex.png) | ![transforms](docs/example-transforms.png) | ![compute](docs/example-compute.png) | ![water](docs/example-water.png) |
+| Watches in the vertex shader. | A position watched after every transform, from the mesh to the pixel. | A compute shader whose picture a second pass reads. | Waves on a plane of 300 by 300 segments, with a ripple texture. |
 
 | [tessellation](examples/tessellation) | [geometry](examples/geometry) | [meshlets](examples/meshlets) |
 |:---:|:---:|:---:|

@@ -320,7 +320,7 @@ bool looksLikeColour(const std::string& path) {
     return false;
 }
 
-std::string valueText(const WatchResult& watch, const float* v) {
+std::string valueText(const WatchResult& watch, const float* v, int digits = 6) {
     std::string out;
     char text[40];
     for (uint32_t i = 0; i < watch.components; i++) {
@@ -332,7 +332,7 @@ std::string valueText(const WatchResult& watch, const float* v) {
         default:
             if (std::isnan(v[i])) snprintf(text, sizeof text, "NaN");
             else if (std::isinf(v[i])) snprintf(text, sizeof text, v[i] > 0 ? "Inf" : "-Inf");
-            else snprintf(text, sizeof text, "%.6g", (double)v[i]);
+            else snprintf(text, sizeof text, "%.*g", digits, (double)v[i]);
             break;
         }
         out += (i ? "  " : "") + std::string(text);
@@ -1833,7 +1833,7 @@ void Viewer::side() {
             widest = std::max(widest, ImGui::CalcTextSize(((watch.trigger ? "if " : "") + watch.name).c_str()).x);
         }
         const float room = ImGui::GetContentRegionAvail().x;
-        const float names = std::min(std::max(widest + ImGui::GetStyle().CellPadding.x * 2, room * 0.4f), room * 0.6f);
+        const float names = std::min(std::max(widest + ImGui::GetStyle().CellPadding.x * 2, room * 0.25f), room * 0.6f);
         if (ImGui::BeginTable("values", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
             ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthFixed, names);
             ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
@@ -1877,7 +1877,15 @@ void Viewer::side() {
                 for (uint32_t c = 0; c < watch.components; c++) bad = bad || !std::isfinite(v[c]);
                 const bool fired = watch.watch.trigger && v[0] != 0;
                 if (bad || fired) ImGui::PushStyleColor(ImGuiCol_Text, bad ? kBad : kFired);
-                ImGui::TextUnformatted(valueText(watch, v).c_str());
+                // All of a vector is shown: with fewer digits if that makes it
+                // fit, on a second line if not.
+                const float fits = ImGui::GetContentRegionAvail().x;
+                std::string text = valueText(watch, v);
+                for (int digits = 5; digits >= 4 && ImGui::CalcTextSize(text.c_str()).x > fits; digits--)
+                    text = valueText(watch, v, digits);
+                ImGui::PushTextWrapPos(0);
+                ImGui::TextUnformatted(text.c_str());
+                ImGui::PopTextWrapPos();
                 if (bad || fired) ImGui::PopStyleColor();
             }
             ImGui::EndTable();

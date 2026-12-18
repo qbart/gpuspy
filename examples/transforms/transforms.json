@@ -1,0 +1,24 @@
+// A box taken from the mesh to the screen one transform at a time; see
+// transforms.slang for the watches.
+//   gpuspy view examples/transforms/transforms.json
+{
+  "shader": "transforms.slang",
+  "size": [512, 512],
+  "mesh": "cube",
+  "clearColor": [0.02, 0.02, 0.03, 1],
+  "frames": 240,
+
+  "camera": { "distance": 5, "yaw": 25, "pitch": 20, "fov": 45 },
+
+  "inputs": {
+    // The three steps that put the box in the world. Change one and watch
+    // which of the positions change with it.
+    "object.scale": [1.4, 0.5, 0.8],
+    "object.turn": "=time * pi / 4",
+    "object.offset": [0, "=sin(time * pi / 2) * 0.6", 0],
+
+    "camera.view": "@view",
+    "camera.proj": "@proj",
+    "camera.resolution": "@resolution"
+  }
+}
