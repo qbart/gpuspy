@@ -42,6 +42,7 @@ CAPTURE_IF(any(isnan(color)));  // capture the frame where this is true
 - [Releases](#releases)
 - [Start](#start)
 - [The window](#the-window)
+- [Editing in the window](#editing-in-the-window)
 - [Without a window](#without-a-window)
 - [The project file](#the-project-file)
 - [Watches](#watches)
@@ -221,13 +222,51 @@ values, and can make a shape of another watch, see [Shapes](#shapes).
 
 The camera, the model and every number or colour given in the project file can
 be changed in the right panel (drag, or Ctrl+click to type), and a right-drag
-on the picture orbits the camera. Edits survive reloads but are not written to
-the project file; `Copy as JSON` puts them on the clipboard in its format.
+on the picture orbits the camera. Edits survive reloads; **Save** writes them
+into the project file, and `Copy as JSON` puts them on the clipboard in its
+format.
 
 `Space` plays and pauses, the arrow keys step a frame, `Home` goes back to the
-first, `Ctrl+S` saves a capture of the frame on screen, `Ctrl +` and
-`Ctrl -` change the size of the interface, `Ctrl 0` sets it back to the
-desktop's, and `Ctrl+Q` quits.
+first, `Ctrl+S` saves a capture of the frame on screen, `Ctrl+Z` undoes the
+last change the window made to the project file, `Ctrl +` and `Ctrl -` change
+the size of the interface, `Ctrl 0` sets it back to the desktop's, and
+`Ctrl+Q` quits.
+
+## Editing in the window
+
+The project file does not have to be written by hand: the window writes it.
+
+![The window with a third pass, tone, added after the passes example: on the right its name, shader and mesh, and the list of what its texture input can read, with the pictures and depths of the two passes before it](docs/window-editor.png)
+
+For the pass being looked at, the right panel has:
+
+- **Pass:** its name, its shader and its mesh, each picked from a list of
+  the `.slang` and mesh files in the project's folder and the built-in
+  shapes. *A new shader* writes one from a starter, named after the pass:
+  one that draws the mesh, or one that reads an earlier pass. **Move up**,
+  **Move down** and **Remove** change the order of the passes.
+- **Inputs:** every input of the shader, set or not, and where it gets its
+  value. The list offers what fits the input's type: `@viewProj` and the
+  other matrices for a `float4x4`, `@time` or a formula for a `float`,
+  numbers or a colour, the pictures and depths of earlier passes, the
+  built-in textures and the images in the folder for a texture. *type a
+  value...* takes anything the [project file](#the-project-file) can say.
+  **Fill in by name** gives the inputs that are not set what their names
+  suggest: `viewProj` gets `@viewProj`, `time` gets `@time`, and `source`
+  the picture of the pass before.
+
+**Add a pass**, under the list of passes, adds one after the last: with a new
+shader that draws the mesh, a new one that reads the pass before, or a shader
+already in the folder. Its inputs are filled in by name, so a pass that reads
+the one before shows it at once. A project that has one shader becomes a list
+of passes, the first called `main`. Renaming a pass renames what reads it, and
+removing one takes out the inputs that read it.
+
+Each choice is written to the project file at once, and the window reloads it
+as after any other change. Only what changed is rewritten: the comments, the
+order and the layout of the rest stay as they were, so the file can be edited
+in the window and by hand in turn. **Undo** in the toolbar, or `Ctrl+Z`, puts
+the file back as it was before the last change the window made.
 
 ## Without a window
 
@@ -515,7 +554,9 @@ are in it. A buffer is filled when the project loads and is not written to.
 
 A project can list passes, which run in order, each with a shader, a mesh and
 a picture of its own. A later pass reads what an earlier one drew by naming it
-as a texture input (shortened from `examples/passes`):
+as a texture input. The window can [add passes and connect
+them](#editing-in-the-window); written by hand it looks like this (shortened
+from `examples/passes`):
 
 ```json
 {

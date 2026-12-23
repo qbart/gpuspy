@@ -103,13 +103,28 @@ on anything but a software renderer (llvmpipe) yet.
 - **More shapes** (cylinder, cone, torus) and editing a shape's size and
   segments in the window, which today takes a change to the project file.
 
+## Editing in the window
+
+The window writes the project file: passes, shaders, meshes and where each
+input gets its value (see the README). Not there yet:
+
+- **The other settings of a pass**: its size, colour format, clear colour,
+  culling, `"shape"`, meshlets and groups, and the size and segments of a
+  shape; and those of the project: frames and fps. Still typed in the file.
+- **Inputs that are lists**: buffers, and what rays hit beyond one mesh,
+  are shown as written and changed with *type a value...*.
+- **Redo**, and duplicating a pass.
+- **A project that does not load** can only be undone, not edited, in the
+  window: the editor needs the shaders compiled to know their inputs.
+- An `"inputs"` object whose every input is taken out loses the comments
+  inside it.
+
 ## Releases
 
-- **Windows and macOS releases have not been run by anyone yet.** The Linux
-  archive is made and tried the way the workflow does it. The Windows build
-  compiles and links with a cross-compiler but has never been started, and
-  not with Visual Studio's compiler, which the workflow uses. The macOS one
-  is as untried as the workflow itself.
+- **The Windows and macOS windows have not been opened by anyone yet.** The
+  workflow builds all three archives (Windows with Visual Studio's
+  compiler) and starts each packaged program once, which compiles a shader
+  but opens no window.
 - **Left out:** a Mac with an Intel processor, Linux and Windows on ARM; a
   signed and notarised program for macOS; the validation layer in the
   archive.

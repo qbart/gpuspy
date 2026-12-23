@@ -10,6 +10,7 @@
 #include "shader.h"
 #ifdef GPUSPY_HAS_VIEW
 #include "view.h"
+#include "editor.h"
 #endif
 
 #include <algorithm>
@@ -97,77 +98,6 @@ void printMesh(const std::string& name, const MeshData& mesh) {
 }
 
 // What `gpuspy new` writes. @NAME@ becomes the project's name.
-const char* kStarterShader = R"slang(// @NAME@.slang: starter shader made by `gpuspy new`.
-// Keep `gpuspy view @NAME@.json` open; it reloads when this file is saved.
-
-// Per-frame values. The project file says where each one comes from.
-struct Camera
-{
-    float4x4 viewProj;
-    float3   position;
-    float    time;
-};
-[[vk::binding(0, 0)]] ConstantBuffer<Camera> camera;
-
-[[vk::binding(0, 1)]] Sampler2D albedoMap;
-
-// Per-draw values.
-struct DrawParams
-{
-    float4x4 model;
-    float4   tint;
-};
-[[vk::push_constant]] DrawParams draw;
-
-struct VertexInput
-{
-    [[vk::location(0)]] float3 position;
-    [[vk::location(1)]] float3 normal;
-    [[vk::location(2)]] float2 uv;
-};
-
-struct VertexOutput
-{
-    float4 clipPosition : SV_Position;
-    float3 worldPosition;
-    float3 worldNormal;
-    float2 uv;
-};
-
-[shader("vertex")]
-VertexOutput vertexMain(VertexInput input)
-{
-    float4 world = mul(draw.model, float4(input.position, 1.0));
-
-    VertexOutput output;
-    output.clipPosition  = mul(camera.viewProj, world);
-    output.worldPosition = world.xyz;
-    output.worldNormal   = mul((float3x3)draw.model, input.normal);
-    output.uv            = input.uv;
-    return output;
-}
-
-static const float3 kLightDir = normalize(float3(0.4, 1.0, 0.3));
-
-[shader("fragment")]
-float4 fragmentMain(VertexOutput input) : SV_Target
-{
-    float3 n = normalize(input.worldNormal);
-    float4 albedo = albedoMap.Sample(input.uv) * draw.tint;
-    float diffuse = max(dot(n, kLightDir), 0.0);
-
-    // WATCH shows a value as a picture with its min, max and mean.
-    WATCH(n);
-    WATCH(diffuse);
-
-    float3 color = albedo.rgb * (0.05 + diffuse);
-
-    // CAPTURE_IF marks the frames where the condition is true for any pixel.
-    CAPTURE_IF(any(isnan(color)));
-    return float4(color, albedo.a);
-}
-)slang";
-
 const char* kStarterProject = R"json(// @NAME@.json: starter project made by `gpuspy new`.
 //   gpuspy view @NAME@.json       window with hot reload
 //   gpuspy inspect @NAME@.json    lists the shader's inputs and watches
@@ -214,9 +144,8 @@ int newProject(const std::string& directory) {
     fs::create_directories(dir, failed);
     if (failed) throw std::runtime_error("cannot create " + dir.string() + ": " + failed.message());
 
-    const char* templates[2] = {kStarterShader, kStarterProject};
     for (int i = 0; i < 2; i++) {
-        std::string text = templates[i];
+        std::string text = i == 0 ? starterShader("mesh", name) : kStarterProject;
         for (size_t at; (at = text.find("@NAME@")) != std::string::npos;) text.replace(at, 6, name);
         std::ofstream out(files[i], std::ios::binary);
         out << text;

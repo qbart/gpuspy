@@ -1,4 +1,5 @@
 #include "view.h"
+#include "editor.h"
 
 #include "filewatch.h"
 #include "platform.h"
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 
 namespace gpuspy {
@@ -428,6 +430,19 @@ private:
     bool anyEdit() const;
     void resetEdits();
     void copyEdits();
+    void saveEdits();
+    ProjectEditor& editor();
+    void readDocument();
+    bool edit(const std::function<void()>& change);
+    std::vector<PassSummary> summaries() const;
+    Json inputValue(size_t passIndex, const std::string& input) const;
+    std::string projectRelative(const std::string& path) const;
+    std::unique_ptr<ShaderProgram> compileForEditor(const std::string& relative);
+    std::string writeStarter(const std::string& passName, const std::string& kind);
+    void passPanel(size_t passIndex);
+    void inputRows(size_t passIndex, bool& changed);
+    void addPassButton();
+    void undoEdit();
     void keys();
     void drawFrame(ImDrawData* data);
 
@@ -515,6 +530,19 @@ private:
     bool fit_ = true;
     float zoom_ = 1;      // window pixels per image pixel
     ImVec2 centre_{0, 0}; // image position shown in the middle of the canvas
+    // The project file as the window's editor changes it (see editor.h).
+    std::unique_ptr<ProjectEditor> editor_;
+    std::optional<JsonText> document_; // as it was read last
+    ProjectFiles files_;               // of its folder
+    std::string afterReload_;          // the tile to select once the change has loaded
+    std::string renaming_;             // the pass renameText_ is of
+    char renameText_[64] = {};
+    std::string typing_;               // the input a value is typed for
+    char typed_[1024] = {};
+    char newName_[64] = {};            // of the pass "Add a pass" makes
+    int newKind_ = 0;                  // its shader: 0 new, drawing the mesh; 1 new, reading the pass before;
+    int newShader_ = 0;                //   2 files_.shaders[newShader_]
+    std::string newMesh_ = "sphere";
     bool dragged_ = false;
     bool hovering_ = false, pinned_ = false;
     int hoverX_ = 0, hoverY_ = 0, pinX_ = 0, pinY_ = 0;
@@ -1005,6 +1033,7 @@ void Viewer::reload(const std::vector<std::string>& changed) {
 
     error_ = error;
     statusIsError_ = !fresh;
+    readDocument();
     if (!fresh) {
         fprintf(stderr, "%s\n", error.c_str());
         status_ = changed.empty() ? "could not load the project" : "reload failed at " + clockText();
@@ -1057,6 +1086,11 @@ void Viewer::reload(const std::vector<std::string>& changed) {
     filled_ = std::move(filled);
     messages_ = std::move(messages);
     buildTiles();
+    if (!afterReload_.empty()) {
+        for (auto& tile : tiles_)
+            if (tile.key == afterReload_) selectedKey_ = tile.key;
+        afterReload_.clear();
+    }
     if (session_->project.frames > 1) frame_ = std::min(frame_, session_->project.frames - 1);
     triggers_.clear();
     lastFired_ = false;
@@ -1210,6 +1244,7 @@ void Viewer::keys() {
     // Quits from anywhere, also while a number is being typed.
     if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Q)) glfwSetWindowShouldClose(window_, GLFW_TRUE);
     if (io.WantTextInput) return;
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z)) undoEdit();
     // The interface scale, like a browser's zoom. These work with nothing
     // loaded too. The change is applied before the next frame starts.
     if (io.KeyCtrl) {
@@ -1274,6 +1309,11 @@ void Viewer::toolbar() {
     if (ImGui::Button("Save capture")) saveCapture();
     ImGui::SetItemTooltip("Writes this frame, with all its watches, to %s (Ctrl+S)", options_.out.c_str());
     ImGui::EndDisabled();
+    if (editor_ && editor_->canUndo()) {
+        ImGui::SameLine(0, 18 * scale_);
+        if (ImGui::Button("Undo")) undoEdit();
+        ImGui::SetItemTooltip("Puts the project file back as it was before the last change made here (Ctrl+Z)");
+    }
 
     if (!status_.empty()) {
         ImGui::SameLine(0, 18 * scale_);
@@ -1402,6 +1442,7 @@ void Viewer::tileList() {
         }
         if (stageOpen) tileRow(i);
     }
+    addPassButton();
 }
 
 // Colour and watch values at one pixel of a pass, read back from the GPU. The
@@ -1737,10 +1778,11 @@ void Viewer::copyEdits() {
     statusIsError_ = false;
 }
 
-// Camera, model and inputs of the pass being looked at. Numbers written in the
-// project file can be dragged (Ctrl+click to type); nothing is written back.
+// The pass being looked at: its shader and mesh, camera, model and inputs.
+// What an input gets is chosen from a list and written to the project file
+// at once; numbers can be dragged (Ctrl+click to type) and are written when
+// Save is pressed.
 void Viewer::inputsPanel(size_t passIndex) {
-    SessionPass& state = session_->passes[passIndex];
     const ImU32 kEdited = IM_COL32(120, 200, 255, 255);
     bool changed = false;
 
@@ -1773,15 +1815,21 @@ void Viewer::inputsPanel(size_t passIndex) {
         return true;
     };
 
+    passPanel(passIndex);
+
     if (anyEdit()) {
+        ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, kEdited);
         ImGui::TextUnformatted("Edited here, not in the file:");
         ImGui::PopStyleColor();
+        if (ImGui::SmallButton("Save")) saveEdits();
+        ImGui::SetItemTooltip("Writes the edited values into the project file (Ctrl+Z undoes it).");
+        ImGui::SameLine();
         if (ImGui::SmallButton("Reset all")) resetEdits();
         ImGui::SameLine();
         if (ImGui::SmallButton("Copy as JSON")) copyEdits();
-        ImGui::SetItemTooltip("The project file is not changed. This copies the edited values in its\n"
-                              "format, to paste into it.");
+        ImGui::SetItemTooltip("Copies the edited values in the project file's format, to paste\n"
+                              "into it by hand.");
     }
 
     const int cameraPass = cameraPassFor(passIndex);
@@ -1829,57 +1877,328 @@ void Viewer::inputsPanel(size_t passIndex) {
         ImGui::PopID();
     }
 
-    ImGui::SeparatorText("Inputs");
-    if (state.sources.empty() && state.info.textures.empty()) ImGui::TextDisabled("none");
+    inputRows(passIndex, changed);
+    if (changed) needRender_ = true;
+}
+
+ProjectEditor& Viewer::editor() {
+    if (!editor_) editor_ = std::make_unique<ProjectEditor>(options_.project);
+    return *editor_;
+}
+
+// The project file as it is now, and the files of its folder, for the editor.
+void Viewer::readDocument() {
+    try {
+        document_ = editor().read();
+    } catch (const std::exception&) {
+        document_.reset();
+    }
+    files_ = listProjectFiles(std::filesystem::absolute(options_.project).parent_path().string());
+}
+
+// Makes a change to the project file and says what it was; the file watcher
+// then reloads the project as after any change to it.
+bool Viewer::edit(const std::function<void()>& change) {
+    try {
+        change();
+    } catch (const std::exception& e) {
+        status_ = std::string("not changed: ") + e.what();
+        statusIsError_ = true;
+        return false;
+    }
+    status_ = std::filesystem::path(options_.project).filename().string() + ": " + editor().lastChange();
+    statusIsError_ = false;
+    readDocument();
+    return true;
+}
+
+std::vector<PassSummary> Viewer::summaries() const {
+    std::vector<PassSummary> out;
+    for (auto& pass : session_->passes) out.push_back({pass.pass->name, pass.renderer->grid()});
+    return out;
+}
+
+// The value the project file gives an input of a pass: null when none.
+Json Viewer::inputValue(size_t passIndex, const std::string& input) const {
+    if (!document_) return nullptr;
+    try {
+        JsonText::Path path = ProjectEditor::passPath(*document_, passIndex);
+        path.push_back("inputs");
+        path.push_back(input);
+        return document_->has(path) ? document_->value(path) : Json();
+    } catch (const std::exception&) {
+        return nullptr;
+    }
+}
+
+// A path as the project file writes it: relative to its folder, with '/'.
+std::string Viewer::projectRelative(const std::string& path) const {
+    std::error_code error;
+    const auto relative = std::filesystem::relative(path, session_->project.directory, error);
+    return error || relative.empty() ? path : relative.generic_string();
+}
+
+// Compiles a shader of the project's folder to see what inputs it has; null
+// (with the reason in the status line) when it does not compile.
+std::unique_ptr<ShaderProgram> Viewer::compileForEditor(const std::string& relative) {
+    try {
+        const std::string path = (std::filesystem::path(session_->project.directory) / relative).string();
+        return std::make_unique<ShaderProgram>(host_.compiler.compile(path, {}));
+    } catch (const std::exception&) {
+        return nullptr;
+    }
+}
+
+// Writes a new shader for a pass from one of the starters, named after the
+// pass, and returns its name as the project file writes it.
+std::string Viewer::writeStarter(const std::string& passName, const std::string& kind) {
+    namespace fs = std::filesystem;
+    const fs::path directory = session_->project.directory;
+    std::string stem = passName;
+    for (int n = 2; fs::exists(directory / (stem + ".slang")); n++) stem = passName + std::to_string(n);
+    const fs::path file = directory / (stem + ".slang");
+    std::ofstream out(file, std::ios::binary);
+    out << starterShader(kind, stem);
+    out.close();
+    if (!out) throw std::runtime_error("cannot write " + file.string());
+    return stem + ".slang";
+}
+
+// Name, shader and mesh of the pass being looked at, and its place in the list.
+void Viewer::passPanel(size_t index) {
+    const SessionPass& state = session_->passes[index];
+    const Pass& pass = *state.pass;
+    const bool list = session_->project.hasPassList;
+    const size_t count = session_->passes.size();
+    ImGui::PushID("pass");
+    ImGui::SeparatorText(list ? ("Pass " + pass.name).c_str() : "Pass");
+    if (ImGui::BeginTable("rows", 2, ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch, 0.36f);
+        ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch, 0.64f);
+        auto row = [&](const char* name) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(name);
+            ImGui::TableNextColumn();
+            ImGui::SetNextItemWidth(-FLT_MIN);
+        };
+        if (list) {
+            row("name");
+            if (renaming_ != pass.name) {
+                renaming_ = pass.name;
+                snprintf(renameText_, sizeof renameText_, "%s", pass.name.c_str());
+            }
+            if (ImGui::InputText("##name", renameText_, sizeof renameText_,
+                                 ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsNoBlank |
+                                     ImGuiInputTextFlags_AutoSelectAll)) {
+                const std::string name = renameText_;
+                if (edit([&] { editor().renamePass(index, name); })) afterReload_ = name + "/color";
+            }
+            ImGui::SetItemTooltip("Enter renames the pass, and what reads it.");
+        }
+
+        row("shader");
+        const std::string shader = projectRelative(pass.shader);
+        if (ImGui::BeginCombo("##shader", shader.c_str(), ImGuiComboFlags_HeightLarge)) {
+            for (auto& file : files_.shaders)
+                if (ImGui::Selectable(file.c_str(), file == shader) && file != shader) {
+                    std::unique_ptr<ShaderProgram> program = compileForEditor(file);
+                    edit([&] { editor().setShader(index, file, program.get(), summaries()); });
+                }
+            ImGui::SeparatorText("A new shader");
+            for (auto [kind, label] : {std::pair<const char*, const char*>{"mesh", "that draws the mesh"},
+                                       {"image", "that reads an earlier pass"}}) {
+                if (std::string(kind) == "image" && index == 0) continue;
+                if (!ImGui::Selectable(label)) continue;
+                edit([&, kind = std::string(kind)] {
+                    const std::string file = writeStarter(pass.name, kind);
+                    std::unique_ptr<ShaderProgram> program = compileForEditor(file);
+                    editor().setShader(index, file, program.get(), summaries(),
+                                       kind == "image" ? Json("fullscreen") : Json());
+                });
+                readDocument();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("%s", pass.shader.c_str());
+
+        if (!state.renderer->grid()) {
+            row("mesh");
+            const std::string mesh = pass.meshFile.empty() ? pass.mesh : projectRelative(pass.meshFile);
+            if (ImGui::BeginCombo("##mesh", mesh.c_str(), ImGuiComboFlags_HeightLarge)) {
+                for (const char* shape : {"sphere", "cube", "plane", "quad", "fullscreen"})
+                    if (ImGui::Selectable(shape, mesh == shape) && mesh != shape)
+                        edit([&] { editor().setPassValue(index, "mesh", shape); });
+                if (!files_.meshes.empty()) ImGui::SeparatorText("Files in the project's folder");
+                for (auto& file : files_.meshes)
+                    if (ImGui::Selectable(file.c_str(), file == mesh) && file != mesh)
+                        edit([&] { editor().setPassValue(index, "mesh", file); });
+                ImGui::EndCombo();
+            }
+        }
+        ImGui::EndTable();
+    }
+    if (list) {
+        ImGui::BeginDisabled(index == 0);
+        if (ImGui::SmallButton("Move up")) edit([&] { editor().movePass(index, -1); });
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(index + 1 >= count);
+        if (ImGui::SmallButton("Move down")) edit([&] { editor().movePass(index, 1); });
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(count < 2);
+        if (ImGui::SmallButton("Remove")) edit([&] { editor().removePass(index); });
+        ImGui::SetItemTooltip("Takes the pass out of the project file, and the inputs of other passes that\n"
+                              "read it. Its shader file stays. Ctrl+Z puts it back.");
+        ImGui::EndDisabled();
+    }
+    ImGui::PopID();
+}
+
+// Every input of the pass's shader: where it gets its value from, chosen from
+// what fits it, and the value itself where it is a number or a colour.
+void Viewer::inputRows(size_t passIndex, bool& changed) {
+    SessionPass& state = session_->passes[passIndex];
     const PassOriginal& original = originals_[passIndex];
-    for (auto& source : state.sources) {
-        const UniformField* field = nullptr;
-        for (auto& param : state.renderer->program().params)
-            for (auto& f : param.fields)
-                if (f.path == source.path) field = &f;
-        const bool constant = source.constant();
-        const size_t n = source.numbers.size();
-        const bool editable = constant && field && field->rows == 1 && field->count == 1 && n >= 1 && n <= 4;
-        ImGui::PushID(source.path.c_str());
+    const ImU32 kEdited = IM_COL32(120, 200, 255, 255);
+    const std::vector<InputSlot> slots = inputSlots(state.renderer->program());
+    const std::vector<PassSummary> passes = summaries();
+
+    ImGui::SeparatorText("Inputs");
+    bool guessable = false;
+    for (auto& slot : slots)
+        guessable = guessable || (inputValue(passIndex, slot.path).is_null() && !guessInput(slot, passes, passIndex).is_null());
+    if (guessable) {
+        if (ImGui::SmallButton("Fill in by name"))
+            edit([&] { editor().fillInputs(passIndex, state.renderer->program(), passes); });
+        ImGui::SetItemTooltip("Gives the inputs that are not set a value their name suggests:\n"
+                              "@viewProj for viewProj, @time for time, the pass before for source.");
+    }
+    if (slots.empty()) ImGui::TextDisabled("none");
+
+    for (auto& slot : slots) {
+        ImGui::PushID(slot.path.c_str());
+        UniformSource* source = nullptr;
+        for (auto& s : state.sources)
+            if (s.path == slot.path) source = &s;
+        const UniformField* field = slot.kind == InputSlot::Numbers ? &slot.field : nullptr;
+        const size_t n = source ? source->numbers.size() : 0;
+        const bool editable = source && source->constant() && field && field->rows == 1 && field->count == 1 &&
+                              n >= 1 && n <= 4;
+        auto was = original.constants.find(slot.path);
+        const bool edited = editable && was != original.constants.end() && was->second != source->numbers;
+
+        // The name, and its type.
+        if (edited) ImGui::PushStyleColor(ImGuiCol_Text, kEdited);
+        ImGui::TextUnformatted(slot.path.c_str());
+        if (edited) ImGui::PopStyleColor();
+        if (edited && ImGui::IsItemClicked(ImGuiMouseButton_Right)) source->numbers = was->second, changed = true;
+        if (edited) ImGui::SetItemTooltip("Edited here. Right-click to go back to the project file's value.");
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", slot.type.c_str());
+        ImGui::Indent();
+
+        // Where it comes from.
+        if (slot.kind == InputSlot::Output) {
+            ImGui::TextDisabled("the picture this pass writes");
+        } else {
+            const std::vector<InputChoice> choices = choicesFor(slot, passes, passIndex, files_);
+            const Json current = inputValue(passIndex, slot.path);
+            const int chosen = choiceOf(choices, current);
+            std::string shown = chosen >= 0 ? choices[(size_t)chosen].label : current.dump();
+            if (shown.size() > 60) shown = shown.substr(0, 57) + "...";
+            bool type = false;
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            if (ImGui::BeginCombo("##from", shown.c_str(), ImGuiComboFlags_HeightLarge)) {
+                std::string group;
+                for (size_t i = 0; i < choices.size(); i++) {
+                    const InputChoice& choice = choices[i];
+                    if (choice.group != group) {
+                        group = choice.group;
+                        if (!group.empty()) ImGui::SeparatorText(group.c_str());
+                    }
+                    ImGui::PushID((int)i);
+                    if (ImGui::Selectable(choice.label.c_str(), (int)i == chosen) && (int)i != chosen) {
+                        const Json value = choice.value;
+                        const std::string path = slot.path;
+                        edit([&] {
+                            if (value.is_null()) editor().clearInput(passIndex, path);
+                            else editor().setInput(passIndex, path, value);
+                        });
+                    }
+                    if (!choice.note.empty()) {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("%s", choice.note.c_str());
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::SeparatorText("");
+                type = ImGui::Selectable("type a value...");
+                ImGui::EndCombo();
+            }
+            if (type) {
+                typing_ = slot.path;
+                snprintf(typed_, sizeof typed_, "%s", current.is_null() ? "" : current.dump().c_str());
+                ImGui::OpenPopup("type");
+            }
+            if (ImGui::BeginPopup("type")) {
+                ImGui::TextDisabled("A value as the project file writes it: 0.5, [1, 0, 0],\n"
+                                    "\"=sin(time)\", \"#ff8800\", \"@time\" or a file name.");
+                if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+                ImGui::SetNextItemWidth(360 * scale_);
+                if (ImGui::InputText("##typed", typed_, sizeof typed_, ImGuiInputTextFlags_EnterReturnsTrue)) {
+                    const std::string text = typed_;
+                    Json value;
+                    try {
+                        value = Json::parse(text);
+                    } catch (const std::exception&) {
+                        value = text; // a name, written without its quotes
+                    }
+                    const std::string path = typing_;
+                    edit([&] {
+                        if (text.empty()) editor().clearInput(passIndex, path);
+                        else editor().setInput(passIndex, path, value);
+                    });
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+            }
+        }
+
+        // The value, where it can be changed here or is worth seeing.
         if (editable) {
-            auto was = original.constants.find(source.path);
-            const bool edited = was != original.constants.end() && was->second != source.numbers;
-            if (edited) ImGui::PushStyleColor(ImGuiCol_Text, kEdited);
-            ImGui::TextUnformatted(source.path.c_str());
-            if (edited) ImGui::PopStyleColor();
-            if (edited && ImGui::IsItemClicked(ImGuiMouseButton_Right)) source.numbers = was->second, changed = true;
-            if (edited) ImGui::SetItemTooltip("Edited here. Right-click to go back to the project file's value.");
-            ImGui::Indent();
-            if (source.colour) {
+            if (source->colour) {
                 // Written as "#rrggbb" in the file and edited the same way: the
                 // picker works in the colours of the screen, 8 bits a channel,
                 // and the shader gets the linear values.
-                const HexColour now = hexOf(source.numbers);
+                const HexColour now = hexOf(source->numbers);
                 float v[4] = {now.rgba[0] / 255.0f, now.rgba[1] / 255.0f, now.rgba[2] / 255.0f, now.rgba[3] / 255.0f};
                 const ImGuiColorEditFlags flags = ImGuiColorEditFlags_DisplayHex | ImGuiColorEditFlags_Uint8 |
                                                   ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_AlphaBar;
                 ImGui::SetNextItemWidth(-FLT_MIN);
                 if (n == 4 ? ImGui::ColorEdit4("##hex", v, flags) : ImGui::ColorEdit3("##hex", v, flags)) {
-                    HexColour edited;
-                    for (size_t k = 0; k < n; k++) edited.rgba[k] = (uint8_t)std::lround(std::clamp(v[k], 0.0f, 1.0f) * 255);
-                    std::vector<double> linear = edited.linear();
+                    HexColour picked;
+                    for (size_t k = 0; k < n; k++) picked.rgba[k] = (uint8_t)std::lround(std::clamp(v[k], 0.0f, 1.0f) * 255);
+                    std::vector<double> linear = picked.linear();
                     linear.resize(n);
-                    source.numbers = linear;
+                    source->numbers = linear;
                     changed = true;
                 }
             } else if (field->scalar == ScalarKind::Bool) {
                 for (size_t k = 0; k < n; k++) {
-                    bool on = source.numbers[k] != 0;
+                    bool on = source->numbers[k] != 0;
                     ImGui::PushID((int)k);
                     if (k) ImGui::SameLine();
-                    if (ImGui::Checkbox("##b", &on)) source.numbers[k] = on ? 1 : 0, changed = true;
+                    if (ImGui::Checkbox("##b", &on)) source->numbers[k] = on ? 1 : 0, changed = true;
                     ImGui::PopID();
                 }
             } else if (field->scalar == ScalarKind::Float) {
                 float v[4] = {0, 0, 0, 0};
-                for (size_t k = 0; k < n; k++) v[k] = (float)source.numbers[k];
+                for (size_t k = 0; k < n; k++) v[k] = (float)source->numbers[k];
                 bool moved = false;
-                if (n >= 3 && looksLikeColour(source.path)) {
+                if (n >= 3 && looksLikeColour(slot.path)) {
                     const ImGuiColorEditFlags flags = ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel |
                                                       ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR |
                                                       ImGuiColorEditFlags_AlphaBar;
@@ -1892,59 +2211,194 @@ void Viewer::inputsPanel(size_t passIndex) {
                 moved |= ImGui::DragScalarN("##v", ImGuiDataType_Float, v, (int)n, std::max(0.002f, largest * 0.005f),
                                             nullptr, nullptr, "%.4g");
                 if (moved) {
-                    for (size_t k = 0; k < n; k++) source.numbers[k] = v[k];
+                    for (size_t k = 0; k < n; k++) source->numbers[k] = v[k];
                     changed = true;
                 }
             } else {
                 int v[4] = {0, 0, 0, 0};
-                for (size_t k = 0; k < n; k++) v[k] = (int)source.numbers[k];
+                for (size_t k = 0; k < n; k++) v[k] = (int)source->numbers[k];
                 const int zero = 0;
                 ImGui::SetNextItemWidth(-FLT_MIN);
                 if (ImGui::DragScalarN("##v", ImGuiDataType_S32, v, (int)n, 0.1f,
                                        field->scalar == ScalarKind::Uint ? &zero : nullptr, nullptr, "%d")) {
-                    for (size_t k = 0; k < n; k++) source.numbers[k] = v[k];
+                    for (size_t k = 0; k < n; k++) source->numbers[k] = v[k];
                     changed = true;
                 }
             }
-            ImGui::Unindent();
-        } else {
+        } else if (source) {
             // Computed values and matrices are shown as they went to the shader.
-            ImGui::TextUnformatted(source.path.c_str());
-            if (!source.builtin.empty()) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("@%s%s", source.from != state.pass ? (source.from->name + ".").c_str() : "",
-                                    source.builtin.c_str());
-            }
-            ImGui::Indent();
-            for (auto& formula : source.formulas)
+            for (auto& formula : source->formulas)
                 if (!formula.empty()) ImGui::TextDisabled("= %s", formula.text().c_str());
-            ImGui::Unindent();
-            auto sent = state.info.uniforms.find(source.path);
+            auto sent = state.info.uniforms.find(source->path);
             if (sent != state.info.uniforms.end()) {
                 const std::vector<double>& values = sent->second;
-                ImGui::Indent();
                 const size_t perLine = values.size() == 16 ? 4 : values.size() == 9 ? 3 : values.size();
                 for (size_t at = 0; at < values.size(); at += perLine) {
-                    std::string row;
+                    std::string line;
                     char text[32];
                     for (size_t k = at; k < std::min(values.size(), at + perLine); k++) {
                         snprintf(text, sizeof text, values.size() > 4 ? "%8.3f" : "%.5g", values[k]);
-                        row += (k > at ? "  " : "") + std::string(text);
+                        line += (k > at ? "  " : "") + std::string(text);
                     }
-                    ImGui::TextDisabled("%s", row.c_str());
+                    ImGui::TextDisabled("%s", line.c_str());
                 }
-                ImGui::Unindent();
             }
         }
+        ImGui::Unindent();
         ImGui::PopID();
     }
-    for (auto& [name, source] : state.info.textures) {
-        ImGui::TextUnformatted(name.c_str());
+}
+
+// Writes the camera, model and numbers edited here into the project file.
+void Viewer::saveEdits() {
+    // What dragging leaves, such as 26.200005, written as 26.2: places and
+    // angles to 4 decimals, the numbers of inputs to 6 digits.
+    auto placed = [](float v) { return std::round((double)v * 1e4) / 1e4; };
+    auto digits = [](double v) {
+        char text[32];
+        snprintf(text, sizeof text, "%.6g", v);
+        return std::strtod(text, nullptr);
+    };
+    auto three = [&](const float* v) { return Json::array({placed(v[0]), placed(v[1]), placed(v[2])}); };
+    edit([&] {
+        editor().change("saved the values edited here", [&](JsonText& text) {
+            for (size_t i = 0; i < originals_.size(); i++) {
+                const Pass& pass = session_->project.passes[i];
+                const Camera& c = pass.camera;
+                const Camera& oc = originals_[i].camera;
+                auto put = [&](const char* what, const char* key, const Json& value) {
+                    JsonText::Path path = ProjectEditor::placedPath(text, i, what);
+                    path.push_back(key);
+                    text.set(path, value);
+                };
+                if (memcmp(c.target, oc.target, sizeof c.target)) put("camera", "target", three(c.target));
+                if (c.distance != oc.distance) put("camera", "distance", placed(c.distance));
+                if (c.yaw != oc.yaw) put("camera", "yaw", placed(c.yaw));
+                if (c.pitch != oc.pitch) put("camera", "pitch", placed(c.pitch));
+                if (c.fov != oc.fov) put("camera", "fov", placed(c.fov));
+                const Model& m = pass.model;
+                const Model& om = originals_[i].model;
+                if (memcmp(m.position, om.position, sizeof m.position)) put("model", "position", three(m.position));
+                if (memcmp(m.rotate, om.rotate, sizeof m.rotate)) put("model", "rotate", three(m.rotate));
+                if (m.rotateY != om.rotateY) put("model", "rotateY", placed(m.rotateY));
+                if (m.spinY != om.spinY) put("model", "spinY", placed(m.spinY));
+                if (m.scale != om.scale) put("model", "scale", placed(m.scale));
+                for (auto& source : session_->passes[i].sources) {
+                    auto was = originals_[i].constants.find(source.path);
+                    if (was == originals_[i].constants.end() || was->second == source.numbers) continue;
+                    Json value;
+                    if (source.colour) {
+                        value = hexOf(source.numbers).text();
+                    } else if (source.numbers.size() == 1) {
+                        value = digits(source.numbers[0]);
+                    } else {
+                        value = Json::array();
+                        for (double v : source.numbers) value.push_back(digits(v));
+                    }
+                    JsonText::Path path = ProjectEditor::passPath(text, i);
+                    path.push_back("inputs");
+                    path.push_back(source.path);
+                    text.set(path, value);
+                }
+            }
+        });
+    });
+}
+
+void Viewer::undoEdit() {
+    if (!editor_) return;
+    try {
+        if (editor_->undo()) {
+            status_ = std::filesystem::path(options_.project).filename().string() + ": " + editor_->lastChange();
+            statusIsError_ = false;
+        } else {
+            status_ = "nothing to undo: the project file was changed elsewhere since";
+            statusIsError_ = true;
+        }
+    } catch (const std::exception& e) {
+        status_ = std::string("cannot undo: ") + e.what();
+        statusIsError_ = true;
+    }
+    readDocument();
+}
+
+// The button under the list of passes, and what it opens.
+void Viewer::addPassButton() {
+    ImGui::Spacing();
+    if (ImGui::Button("Add a pass")) {
+        const size_t count = session_->passes.size();
+        std::string name;
+        for (size_t n = count + 1; name.empty() || session_->project.findPass(name); n++) name = "pass" + std::to_string(n);
+        snprintf(newName_, sizeof newName_, "%s", name.c_str());
+        newKind_ = count > 0 ? 1 : 0;
+        newShader_ = 0;
+        newMesh_ = newKind_ == 1 ? "fullscreen" : "sphere";
+        ImGui::OpenPopup("add pass");
+    }
+    ImGui::SetItemTooltip("Adds a pass after the last one, with a new shader or one of the folder.");
+    if (!ImGui::BeginPopup("add pass")) return;
+    ImGui::SeparatorText("A new pass, after the last one");
+    ImGui::SetNextItemWidth(240 * scale_);
+    ImGui::InputText("name", newName_, sizeof newName_, ImGuiInputTextFlags_CharsNoBlank);
+    ImGui::Spacing();
+    if (ImGui::RadioButton("a new shader that draws the mesh", newKind_ == 0)) newKind_ = 0, newMesh_ = "sphere";
+    if (!session_->passes.empty() &&
+        ImGui::RadioButton("a new shader that reads the pass before", newKind_ == 1))
+        newKind_ = 1, newMesh_ = "fullscreen";
+    if (!files_.shaders.empty() && ImGui::RadioButton("a shader of the folder", newKind_ == 2)) newKind_ = 2;
+    if (newKind_ == 2) {
+        newShader_ = std::clamp(newShader_, 0, (int)files_.shaders.size() - 1);
         ImGui::Indent();
-        ImGui::TextDisabled("%s", source.c_str());
+        ImGui::SetNextItemWidth(240 * scale_);
+        if (ImGui::BeginCombo("##shader", files_.shaders[(size_t)newShader_].c_str())) {
+            for (size_t i = 0; i < files_.shaders.size(); i++)
+                if (ImGui::Selectable(files_.shaders[i].c_str(), (int)i == newShader_)) newShader_ = (int)i;
+            ImGui::EndCombo();
+        }
         ImGui::Unindent();
     }
-    if (changed) needRender_ = true;
+    ImGui::Spacing();
+    ImGui::SetNextItemWidth(240 * scale_);
+    if (ImGui::BeginCombo("mesh", newMesh_.c_str())) {
+        for (const char* shape : {"sphere", "cube", "plane", "quad", "fullscreen"})
+            if (ImGui::Selectable(shape, newMesh_ == shape)) newMesh_ = shape;
+        for (auto& file : files_.meshes)
+            if (ImGui::Selectable(file.c_str(), newMesh_ == file)) newMesh_ = file;
+        ImGui::EndCombo();
+    }
+    ImGui::Spacing();
+    if (ImGui::Button("Add")) {
+        const std::string name = newName_;
+        const bool added = edit([&] {
+            if (session_->project.findPass(name)) throw std::runtime_error("there is already a pass called " + name);
+            bool plain = !name.empty();
+            for (char c : name) plain = plain && (std::isalnum((unsigned char)c) || c == '_' || c == '-');
+            if (!plain) throw std::runtime_error("a pass's name may only have letters, digits, _ and -");
+            const std::string shader = newKind_ == 2 ? files_.shaders[(size_t)newShader_]
+                                                     : writeStarter(name, newKind_ == 1 ? "image" : "mesh");
+            std::unique_ptr<ShaderProgram> program = compileForEditor(shader);
+            std::vector<PassSummary> passes = summaries();
+            passes.push_back({name, program && program->grid()});
+            Json pass = {{"name", name}, {"shader", shader}};
+            if (!program || !program->grid()) pass["mesh"] = newMesh_;
+            if (program) {
+                Json inputs = Json::object();
+                for (auto& slot : inputSlots(*program)) {
+                    const Json guess = guessInput(slot, passes, passes.size() - 1);
+                    if (!guess.is_null()) inputs[slot.path] = guess;
+                }
+                if (!inputs.empty()) pass["inputs"] = inputs;
+            }
+            editor().addPass(pass);
+        });
+        if (added) {
+            afterReload_ = name + "/color";
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
 }
 
 void Viewer::side() {

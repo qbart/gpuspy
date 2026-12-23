@@ -65,6 +65,8 @@ add_library(gpuspy_core STATIC
     src/filewatch.cpp
     src/inspect.cpp
     src/session.cpp
+    src/document.cpp
+    src/editor.cpp
     src/platform.cpp
     src/third_party.cpp
     "${VULKAN_INCLUDE}/volk/volk.c"
