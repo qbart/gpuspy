@@ -110,6 +110,9 @@ struct Pass : Placed {
     // What a shape is seen with: the pass's camera until the window turns it,
     // which leaves the camera the shader is given where it is.
     Camera shapeCamera;
+    // Whether the pass sets "camera" or "model" itself; one that does not
+    // shares the project's with every other such pass.
+    bool ownCamera = false, ownModel = false;
     std::vector<InputBinding> inputs;
 };
 

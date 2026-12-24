@@ -427,6 +427,7 @@ private:
     void side();
     void inputsPanel(size_t passIndex);
     int cameraPassFor(size_t passIndex) const;
+    void shareView(int passIndex);
     bool anyEdit() const;
     void resetEdits();
     void copyEdits();
@@ -1504,6 +1505,7 @@ void Viewer::canvas(Tile& tile, ImVec2 size) {
             needRender_ = true;
         }
         if (both) seen.shapeCamera = seen.camera;
+        if (both) shareView(cameraPass);
     }
     const float width = (float)tile.picture.image.width, height = (float)tile.picture.image.height;
     const ImVec2 middle(origin.x + size.x / 2, origin.y + size.y / 2);
@@ -1732,6 +1734,25 @@ int Viewer::cameraPassFor(size_t passIndex) const {
     return -1;
 }
 
+// Passes that take the project's camera or model, rather than setting their
+// own, keep seeing the same: one moved in the window moves them all, so that
+// a pass drawing normals for outlines stays in step with the colours.
+void Viewer::shareView(int passIndex) {
+    if (passIndex < 0) return;
+    auto& passes = session_->project.passes;
+    const Pass& moved = passes[passIndex];
+    for (size_t i = 0; i < passes.size(); i++) {
+        if ((int)i == passIndex) continue;
+        Pass& other = passes[i];
+        if (!moved.ownCamera && !other.ownCamera) {
+            const bool follows = same(other.shapeCamera, other.camera);
+            other.camera = moved.camera;
+            if (follows) other.shapeCamera = other.camera;
+        }
+        if (!moved.ownModel && !other.ownModel) other.model = moved.model;
+    }
+}
+
 bool Viewer::anyEdit() const {
     for (size_t i = 0; i < originals_.size(); i++) {
         const Pass& pass = session_->project.passes[i];
@@ -1896,6 +1917,7 @@ void Viewer::inputsPanel(size_t passIndex) {
             ImGui::EndTable();
         }
         ImGui::PopID();
+        if (changed) shareView(cameraPass);
     }
 
     inputRows(passIndex, changed);

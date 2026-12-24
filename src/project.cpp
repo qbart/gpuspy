@@ -448,6 +448,8 @@ Project loadProject(const std::string& path) {
             for (char c : pass.name) plain = plain && (std::isalnum((unsigned char)c) || c == '_' || c == '-');
             if (!plain) o.fail("name", "may only contain letters, digits, _ and -");
             if (p.findPass(pass.name)) o.fail("name", "is used by more than one pass");
+            pass.ownCamera = o.get("camera") != nullptr;
+            pass.ownModel = o.get("model") != nullptr;
             readPass(o, pass, p.directory, where);
             if (pass.shader.empty()) throw std::runtime_error(where + ": \"shader\" is required");
             o.finish();

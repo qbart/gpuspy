@@ -224,7 +224,9 @@ values, and can make a shape of another watch, see [Shapes](#shapes).
 
 The camera, the model and every number or colour given in the project file can
 be changed in the right panel (drag, or Ctrl+click to type), and a right-drag
-on the picture orbits the camera. Edits survive reloads; **Save** writes them
+on the picture orbits the camera. Passes that take the project's camera and
+model, rather than setting their own, move together, so a pass that only
+draws normals for outlines stays in step with the colours. Edits survive reloads; **Save** writes them
 into the project file, and `Copy as JSON` puts them on the clipboard in its
 format.
 
