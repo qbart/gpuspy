@@ -97,7 +97,7 @@
       "inputs": {
         "params.resolution": "@resolution",
         "params.direction": [1, 0],
-        "params.spread": 2.5,
+        "params.spread": 1.5,
         "source": "bright.color"
       }
     },
@@ -110,7 +110,7 @@
       "inputs": {
         "params.resolution": "@resolution",
         "params.direction": [0, 1],
-        "params.spread": 2.5,
+        "params.spread": 1.5,
         "source": "blurX.color"
       }
     },
@@ -122,7 +122,7 @@
         "post.resolution": "@resolution",
         "post.proj": "@scene.proj",
         "post.exposure": 1,
-        "post.bloomStrength": 0.8,
+        "post.bloomStrength": 1.2,
         "post.outlineWidth": 2,
         "post.depthEdge": 0.06,
         "post.normalEdge": 0.35,
