@@ -209,8 +209,10 @@ of the window's interface.
 
 With **Fill** ticked, which it is at first, the final picture is drawn as
 large as the middle of the window instead of at the project's `"size"`, and so
-is every pass that has that size. Passes of another size keep theirs. The
-choice is remembered, and `gpuspy run` always uses the project's size.
+is every pass that has that size. A pass of 2, 4, ½, ¼ or ⅛ times that size
+(one drawn larger to be averaged down, a glow drawn smaller) keeps that ratio.
+Passes of another size, such as a shadow map, keep theirs. The choice is
+remembered, and `gpuspy run` always uses the project's size.
 
 **Wire** (or `W`) draws the edges of the triangles instead of filling them, in
 every pass that draws a mesh. `"wireframe": true` in the project file does the

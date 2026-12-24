@@ -999,6 +999,9 @@ void Viewer::reload(const std::vector<std::string>& changed) {
 
     // With Fill on, the passes that make the final picture are drawn at the
     // size of the canvas: the last pass and every pass the file gives its size.
+    // A pass of 2, 4, 1/2, 1/4 or 1/8 times that size along both directions
+    // (one drawn larger to be averaged down, a glow drawn smaller) keeps that
+    // ratio to the canvas; any other size, such as a shadow map's, stays.
     const bool fill = fill_ && canvasWidth_ && canvasHeight_;
     const uint32_t fillWidth = fill ? canvasWidth_ : 0, fillHeight = fill ? canvasHeight_ : 0;
     fillApplied_ = fill_;
@@ -1006,9 +1009,18 @@ void Viewer::reload(const std::vector<std::string>& changed) {
     std::vector<bool> filled;
     auto resize = [&](Project& project) {
         const uint32_t width = project.passes.back().render.width, height = project.passes.back().render.height;
+        static const uint32_t kRatios[][2] = {{1, 1}, {2, 1}, {4, 1}, {1, 2}, {1, 4}, {1, 8}}; // times, divided by
         for (auto& pass : project.passes) {
-            filled.push_back(fill && pass.render.width == width && pass.render.height == height);
-            if (filled.back()) pass.render.width = fillWidth, pass.render.height = fillHeight;
+            const uint32_t* ratio = nullptr;
+            for (auto& r : kRatios)
+                if (!ratio && (uint64_t)pass.render.width * r[1] == (uint64_t)width * r[0] &&
+                    (uint64_t)pass.render.height * r[1] == (uint64_t)height * r[0])
+                    ratio = r;
+            filled.push_back(fill && ratio);
+            if (filled.back()) {
+                pass.render.width = std::max<uint32_t>(1, (uint32_t)((uint64_t)fillWidth * ratio[0] / ratio[1]));
+                pass.render.height = std::max<uint32_t>(1, (uint32_t)((uint64_t)fillHeight * ratio[0] / ratio[1]));
+            }
         }
     };
 
@@ -1701,13 +1713,22 @@ void Viewer::centre() {
 }
 
 // The pass whose camera and model the given pass is drawn with: its own if
-// one of its inputs is a camera value, else that of the nearest earlier pass
-// (a post-processing pass shows what an earlier camera saw). -1 if none.
+// one of its inputs is a camera value of its own, else that of the pass whose
+// camera values it reads ("@scene.proj"), else that of the nearest earlier
+// pass (a post-processing pass shows what an earlier camera saw). A pass that
+// reads its own camera and another's, as one that looks up a shadow map
+// does, is drawn with its own. -1 if none.
 int Viewer::cameraPassFor(size_t passIndex) const {
-    for (size_t i = passIndex + 1; i-- > 0;)
+    for (size_t i = passIndex + 1; i-- > 0;) {
+        int other = -1;
         for (auto& source : session_->passes[i].sources)
-            if (!source.builtin.empty() && usesCamera(source.builtin))
-                return (int)(source.from - session_->project.passes.data());
+            if (!source.builtin.empty() && usesCamera(source.builtin)) {
+                const int from = (int)(source.from - session_->project.passes.data());
+                if (from == (int)i) return from;
+                if (other < 0) other = from;
+            }
+        if (other >= 0) return other;
+    }
     return -1;
 }
 
