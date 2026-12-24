@@ -1,0 +1,140 @@
+// A teapot drawn as a cartoon, in seven passes. Each is a picture of its own
+// in the window, and every value below can be changed there.
+//   shadow         the scene seen from the light: its depth is the shadow map
+//   scene          banded light, shadows, a hard highlight and a rim, in floats
+//   normals        which way each pixel faces and what part it is of, for the outline
+//   bright         what is bright enough to glow, at half the size
+//   blurX, blurY   that blurred across, then down
+//   final          outline, glow and tone mapping
+//   gpuspy view examples/toon/toon.json
+{
+  "size": [768, 512],
+  "frames": 720,   // a whole turn of the teapot, at 60 a second
+
+  // Shared by the passes that draw the teapot; the others draw "fullscreen".
+  // teapot.obj is already the right size, standing on the ground at y = 0.
+  "mesh": "teapot.obj",
+  "model": { "fit": false, "spinY": 30 },
+  "camera": { "target": [0.1, 0.6, 0], "distance": 4.8, "yaw": 28, "pitch": 22, "fov": 40 },
+  "cull": "none",
+
+  "passes": [
+    {
+      "name": "shadow",
+      "shader": "shadow.slang",
+      "size": [1024, 1024],
+      // This pass's camera is the light: where it is, and what it sees.
+      "camera": { "target": [0, 0.4, 0], "distance": 7, "yaw": -20, "pitch": 50, "fov": 50, "near": 3, "far": 14 },
+      "inputs": {
+        "light.viewProj": "@viewProj",
+        "light.model": "@model",
+        "light.near": 5,
+        "light.far": 10
+      }
+    },
+    {
+      "name": "scene",
+      "shader": "scene.slang",
+      "size": [1536, 1024],   // twice the final picture's, which averages it down
+      "colorFormat": "rgba32f",
+      "clearColor": [0, 0, 0, 0],
+      "inputs": {
+        "scene.viewProj": "@viewProj",
+        "scene.model": "@model",
+        "scene.cameraPosition": "@cameraPosition",
+
+        "light.viewProj": "@shadow.viewProj",
+        "light.proj": "@shadow.proj",
+        "light.position": "@shadow.cameraPosition",
+        "light.mapSize": "@shadow.resolution",
+        "light.colour": "#fff2dc",
+        "light.bias": 0.03,
+        "light.normalOffset": 0.04,
+        "shadowMap": "shadow.depth",
+
+        "toon.potColour": "#e2553c",
+        "toon.groundColour": "#b9d6a2",
+        "toon.bands": 3,
+        "toon.softness": 0.08,
+        "toon.highlightSize": 0.04,
+        "toon.highlightStrength": 3,
+        "toon.rimColour": "#ffd9a8",
+        "toon.rimSize": 0.22,
+        "toon.rimStrength": 1.6,
+        "toonRamp": { "gradient": ["#8f7fb8", "#cfc3e3", "#ffffff"] }
+      }
+    },
+    {
+      "name": "normals",
+      "shader": "normals.slang",
+      "size": [1536, 1024],
+      "clearColor": [0.5, 0.5, 0.5, 0],
+      "inputs": {
+        "camera.viewProj": "@viewProj",
+        "camera.view": "@view",
+        "camera.model": "@model"
+      }
+    },
+    {
+      "name": "bright",
+      "shader": "bright.slang",
+      "mesh": "fullscreen",
+      "size": [384, 256],
+      "colorFormat": "rgba32f",
+      "inputs": {
+        "params.resolution": "@resolution",
+        "params.threshold": 1.1,
+        "params.knee": 0.4,
+        "source": "scene.color"
+      }
+    },
+    {
+      "name": "blurX",
+      "shader": "blur.slang",
+      "mesh": "fullscreen",
+      "size": [384, 256],
+      "colorFormat": "rgba32f",
+      "inputs": {
+        "params.resolution": "@resolution",
+        "params.direction": [1, 0],
+        "params.spread": 2.5,
+        "source": "bright.color"
+      }
+    },
+    {
+      "name": "blurY",
+      "shader": "blur.slang",
+      "mesh": "fullscreen",
+      "size": [384, 256],
+      "colorFormat": "rgba32f",
+      "inputs": {
+        "params.resolution": "@resolution",
+        "params.direction": [0, 1],
+        "params.spread": 2.5,
+        "source": "blurX.color"
+      }
+    },
+    {
+      "name": "final",
+      "shader": "final.slang",
+      "mesh": "fullscreen",
+      "inputs": {
+        "post.resolution": "@resolution",
+        "post.proj": "@scene.proj",
+        "post.exposure": 1,
+        "post.bloomStrength": 0.8,
+        "post.outlineWidth": 2,
+        "post.depthEdge": 0.06,
+        "post.normalEdge": 0.35,
+        "post.outlineColour": "#1d1626",
+        "post.skyTop": "#8fb8e8",
+        "post.skyBottom": "#f6dcc6",
+        "post.vignette": 0.6,
+        "sceneColor": "scene.color",
+        "sceneDepth": "scene.depth",
+        "sceneNormals": "normals.color",
+        "bloom": "blurY.color"
+      }
+    }
+  ]
+}

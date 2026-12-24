@@ -14,6 +14,7 @@ full texts that a licence asks to be passed on are in this folder.
 | cgltf, with jsmn | Copyright (c) 2018-2021 Johannes Kuhlmann, (c) 2010 Serge A. Zaitsev | MIT |
 | tinyobjloader, with parts of fast_float (changed: five helper functions made `constexpr`, marked `gpuspy:` in the file) | Copyright (c) 2012-Present Syoyo Fujita and many contributors, (c) 2021 The fast_float authors | MIT |
 | stb_image, stb_image_write | Copyright (c) 2017 Sean Barrett | MIT or public domain |
+| The teapot of `examples/toon`: Martin Newell's Utah teapot (1975), tessellated from its patches as three.js's `TeapotGeometry` gives them | Copyright 2010-2026 three.js authors | MIT |
 | MoltenVK, in a release for macOS | Copyright The Brenwill Workshop Ltd. and contributors, see `moltenvk.txt` | Apache 2.0 |
 
 ## The MIT licence

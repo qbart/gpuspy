@@ -98,10 +98,10 @@ Each is a folder under [`examples/`](examples) with a project file to open:
 | ![tessellation](docs/example-tessellation.png) | ![geometry](docs/example-geometry.png) | ![meshlets](docs/example-meshlets.png) |
 | A hull and a domain shader cut 128 triangles finer near the camera. | A geometry shader moves the triangles of a sphere apart. | A mesh shader draws a sphere in meshlets; a task shader leaves some out. |
 
-| [rays](examples/rays) | [raytracing](examples/raytracing) |
-|:---:|:---:|
-| ![rays](docs/example-rays.png) | ![raytracing](docs/example-raytracing.png) |
-| A fragment shader that traces rays: shadows and a mirror. | Ray generation, miss, closest hit and any hit shaders: a mirror ball and a cube with holes. |
+| [rays](examples/rays) | [raytracing](examples/raytracing) | [toon](examples/toon) |
+|:---:|:---:|:---:|
+| ![rays](docs/example-rays.png) | ![raytracing](docs/example-raytracing.png) | ![toon](docs/example-toon.png) |
+| A fragment shader that traces rays: shadows and a mirror. | Ray generation, miss, closest hit and any hit shaders: a mirror ball and a cube with holes. | The Utah teapot as a cartoon in seven passes: a shadow map, banded light, outlines and a glow, with watches on each step. |
 
 ## Build
 
@@ -575,6 +575,18 @@ from `examples/passes`):
 
 Settings outside `"passes"` apply to every pass unless it has its own. A pass
 can ask for another pass's built-in values: `"@scene.viewProj"`.
+
+[`examples/toon`](examples/toon) has seven passes, each a step to look at in
+the window:
+
+| Pass | Draws | Reads |
+|---|---|---|
+| `shadow` | The teapot seen from the light, whose camera this pass's is. | |
+| `scene` | Banded light, a hard highlight and a rim, at twice the final size, in floats. | `shadow.depth`, `@shadow.viewProj`, `@shadow.proj`, `@shadow.cameraPosition` |
+| `normals` | Which way each pixel faces, and which part of the teapot it is of. | |
+| `bright` | What is brighter than a threshold, at half the size. | `scene.color` |
+| `blurX`, `blurY` | That blurred across, then down: one shader, two passes. | `bright.color`, then `blurX.color` |
+| `final` | Outlines where distance, facing or part jump, the glow, tone mapping. | `scene.color`, `scene.depth`, `normals.color`, `blurY.color`, `@scene.proj` |
 
 ## Tessellation
 
