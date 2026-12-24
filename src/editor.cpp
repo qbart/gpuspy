@@ -284,10 +284,12 @@ std::vector<InputChoice> choicesFor(const InputSlot& slot, const std::vector<Pas
             add("@invViewProj", "@invViewProj", "from the picture back to the world", computed);
             for (size_t i = 0; i < passes.size(); i++) {
                 if (i == index || passes[i].grid) continue;
-                add("@" + passes[i].name + ".viewProj", "@" + passes[i].name + ".viewProj",
-                    "the camera of " + passes[i].name, "Other passes");
-                add("@" + passes[i].name + ".invViewProj", "@" + passes[i].name + ".invViewProj",
-                    "back to the world from " + passes[i].name, "Other passes");
+                const std::string at = "@" + passes[i].name;
+                add(at + ".view", at + ".view", "the camera of " + passes[i].name, "Other passes");
+                add(at + ".proj", at + ".proj", "the lens of " + passes[i].name, "Other passes");
+                add(at + ".viewProj", at + ".viewProj", "the camera and lens of " + passes[i].name, "Other passes");
+                add(at + ".invViewProj", at + ".invViewProj", "back to the world from " + passes[i].name,
+                    "Other passes");
             }
         } else if (n == 1) {
             if (isFloat) {
@@ -299,8 +301,16 @@ std::vector<InputChoice> choicesFor(const InputSlot& slot, const std::vector<Pas
             if (isFloat) add("formula", "=sin(time * 2)", "worked out every frame", computed, "formula");
         } else if (isFloat && n == 2 && f.count == 1) {
             add("@resolution", "@resolution", "width and height of the picture", computed);
+            for (size_t i = 0; i < passes.size(); i++)
+                if (i != index)
+                    add("@" + passes[i].name + ".resolution", "@" + passes[i].name + ".resolution",
+                        "the picture of " + passes[i].name, "Other passes");
         } else if (isFloat && n == 3 && f.count == 1) {
             add("@cameraPosition", "@cameraPosition", "where the camera is", computed);
+            for (size_t i = 0; i < passes.size(); i++)
+                if (i != index && !passes[i].grid)
+                    add("@" + passes[i].name + ".cameraPosition", "@" + passes[i].name + ".cameraPosition",
+                        "where the camera of " + passes[i].name + " is", "Other passes");
         }
         Json numbers = Json::array();
         for (uint32_t i = 0; i < n; i++) {
