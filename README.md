@@ -945,3 +945,8 @@ void computeMain(uint3 id : SV_DispatchThreadID)
   to it.
 - Nothing is kept from one frame to the next: every frame starts from the
   inputs alone, like everywhere in gpuspy.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The libraries in `third_party/` keep their own
+licenses, listed in [third_party/NOTICES.md](third_party/NOTICES.md).
