@@ -59,6 +59,33 @@ bool addEarlyFragmentTests(std::vector<uint32_t>& code) {
     return true;
 }
 
+// Marks the position a stage hands to the rasterizer as invariant, so that
+// the depth pre-pass and the pass after it, two pipelines with the same
+// vertex shader, put every vertex in exactly the same place. Without it a
+// driver may compile the shader differently for each (Metal does), the
+// depths differ in the last bit, and pixels pass the equal-depth test in
+// neither: the watches have holes in them.
+void addInvariantPosition(std::vector<uint32_t>& code) {
+    const uint32_t opDecorate = 71, opMemberDecorate = 72, builtIn = 11, position = 0, invariant = 18;
+    std::vector<std::pair<size_t, std::vector<uint32_t>>> inserts;
+    std::vector<uint32_t> already;
+    for (size_t i = 5; i < code.size();) {
+        const uint32_t op = code[i] & 0xffff, words = code[i] >> 16;
+        if (words == 0 || i + words > code.size()) return;
+        if (op == opDecorate && words >= 3 && code[i + 2] == invariant) already.push_back(code[i + 1]);
+        if (op == opDecorate && words >= 4 && code[i + 2] == builtIn && code[i + 3] == position)
+            inserts.push_back({i + words, {(3u << 16) | opDecorate, code[i + 1], invariant}});
+        if (op == opMemberDecorate && words >= 5 && code[i + 3] == builtIn && code[i + 4] == position)
+            inserts.push_back({i + words, {(4u << 16) | opMemberDecorate, code[i + 1], code[i + 2], invariant}});
+        i += words;
+    }
+    for (auto it = inserts.rbegin(); it != inserts.rend(); ++it) {
+        if (it->second.size() == 3 && std::find(already.begin(), already.end(), it->second[1]) != already.end())
+            continue;
+        code.insert(code.begin() + (ptrdiff_t)it->first, it->second.begin(), it->second.end());
+    }
+}
+
 VkFormat floatFormat(uint32_t components) {
     switch (components) {
     case 1: return VK_FORMAT_R32_SFLOAT;
@@ -493,6 +520,9 @@ Renderer::Renderer(Gpu& gpu, const ShaderProgram& program, const MeshData& mesh,
         // Pipelines. When watching, a depth pre-pass runs first and the real
         // pass then tests for equal depth with early fragment tests, so exactly
         // the visible fragment of each pixel writes its watches.
+        // Whichever stage places the vertices for the rasterizer.
+        for (auto* code : {&program_.vertexSpirv, &program_.domainSpirv, &program_.geometrySpirv, &program_.meshSpirv})
+            if (!code->empty()) addInvariantPosition(*code);
         if (meshed) {
             meshModule_ = createModule(gpu_, program_.meshSpirv);
             if (!program_.taskSpirv.empty()) taskModule_ = createModule(gpu_, program_.taskSpirv);
@@ -581,7 +611,7 @@ void Renderer::createPipelines(bool lines) {
     VkPipeline& depth = lines ? lineDepthPipeline_ : depthPipeline_;
     if (twoPass_) {
         depth = createPipeline(fragmentModule_, VK_COMPARE_OP_LESS, true, false, lines);
-        main = createPipeline(fragmentEarlyModule_, VK_COMPARE_OP_EQUAL, false, true, lines);
+        main = createPipeline(fragmentEarlyModule_, VK_COMPARE_OP_LESS_OR_EQUAL, false, true, lines);
     } else {
         main = createPipeline(fragmentModule_, VK_COMPARE_OP_LESS, true, true, lines);
     }
@@ -714,6 +744,17 @@ VkPipeline Renderer::createPipeline(VkShaderModule fragment, VkCompareOp depthCo
     depthStencil.depthTestEnable = VK_TRUE;
     depthStencil.depthWriteEnable = depthWrite;
     depthStencil.depthCompareOp = depthCompare;
+    // The pass after the depth pre-pass, which writes no depth, takes its
+    // fragments a little nearer, so that the visible one passes even if a
+    // driver puts it a bit further than the pre-pass did. Only surfaces
+    // that touch the visible one can pass with it. The slope term covers
+    // surfaces seen at a grazing angle, whose depth changes fast across a
+    // pixel and so differs most.
+    if (!depthWrite) {
+        raster.depthBiasEnable = VK_TRUE;
+        raster.depthBiasConstantFactor = -8;
+        raster.depthBiasSlopeFactor = -0.5f;
+    }
 
     VkPipelineColorBlendAttachmentState blendAttachment{};
     blendAttachment.colorWriteMask =
