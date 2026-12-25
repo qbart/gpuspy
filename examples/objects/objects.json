@@ -1,0 +1,15 @@
+// Several objects in one pass: the toon example's teapot and ground, a
+// sphere and a cube, each put in place by its own model. The shader tells
+// them apart by the "object" vertex input, 0 for the first.
+{
+  "shader": "objects.slang",
+  "size": [640, 400],
+  "mesh": [
+    { "mesh": "../toon/teapot.obj", "model": { "fit": false } },
+    { "mesh": "sphere", "model": { "position": [-1.6, 0.5, 0.8], "scale": 0.5 } },
+    { "mesh": "cube", "model": { "position": [1.8, 0.4, -0.6], "rotateY": 30, "scale": 0.4 } }
+  ],
+  "camera": { "target": [0, 0.5, 0], "distance": 6, "yaw": 20, "pitch": 25 },
+  "clearColor": [0.05, 0.05, 0.07, 1],
+  "inputs": { "scene.viewProj": "@viewProj", "scene.model": "@model" }
+}

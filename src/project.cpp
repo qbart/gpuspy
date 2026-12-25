@@ -155,9 +155,39 @@ void perAxis(Object& o, const char* key, T* out, uint32_t axes, const std::strin
 
 // "mesh": a shape or a file by name, or a shape with what to make it with:
 //   { "shape": "plane", "size": [8, 8], "segments": 200, "uvScale": 4 }
+void readModel(Object& o, Placed& p, const std::string& where);
+
 void readMesh(const json& v, Object& o, Placed& p, const std::string& directory, const std::string& where) {
     p.shape = {};
     p.meshFile.clear();
+    p.objects.clear();
+    if (v.is_array()) {
+        // Several objects, each { "mesh": ..., "model": { ... } }.
+        if (v.empty()) o.fail("mesh", "is an empty list; give it at least one { \"mesh\": ... }");
+        std::string names;
+        for (size_t i = 0; i < v.size(); i++) {
+            const std::string at = where + ": mesh: object " + std::to_string(i);
+            if (!v[i].is_object()) throw std::runtime_error(at + ": must be { \"mesh\": ..., \"model\": { ... } }");
+            Object item(v[i], at);
+            const json* mesh = item.get("mesh");
+            if (!mesh) throw std::runtime_error(at + ": \"mesh\" is required");
+            if (mesh->is_array()) item.fail("mesh", "must be one mesh; objects cannot hold objects");
+            Placed object;
+            readMesh(*mesh, item, object, directory, at);
+            readModel(item, object, at);
+            item.finish();
+            if (object.meshFile.empty() && object.shape.shape == "fullscreen")
+                item.fail("mesh", "cannot be the fullscreen triangle, which is no object in the scene");
+            if (object.model.spinY != 0)
+                throw std::runtime_error(at + ": model: \"spinY\" turns the whole pass; an object is put in "
+                                              "place once, so give it \"rotateY\", and \"spinY\" the pass's model");
+            names += (names.empty() ? "" : ", ") + object.mesh;
+            p.objects.push_back(std::move(object));
+        }
+        p.shape.shape.clear();
+        p.mesh = std::to_string(p.objects.size()) + (p.objects.size() == 1 ? " object (" : " objects (") + names + ")";
+        return;
+    }
     if (v.is_string()) {
         p.mesh = v.get<std::string>();
         if (isMeshFile(p.mesh)) p.meshFile = (std::filesystem::path(directory) / p.mesh).lexically_normal().string();
@@ -517,9 +547,92 @@ std::vector<double> viewProjOf(const Camera& camera, uint32_t width, uint32_t he
     return out;
 }
 
+void meshFilesOf(const Placed& placed, std::vector<std::string>& files) {
+    if (!placed.meshFile.empty()) files.push_back(placed.meshFile);
+    for (auto& object : placed.objects) meshFilesOf(object, files);
+}
+
+namespace {
+
+// The objects of a "mesh" list, each moved where its model puts it, as one
+// mesh. A stream that only some of them have is zero for the others; the
+// "object" stream says which of them each vertex is of, 0 for the first.
+MeshData joinObjects(const Placed& placed) {
+    std::vector<MeshData> parts;
+    std::vector<std::string> names; // of the streams, in the order they are first met
+    for (auto& object : placed.objects) {
+        MeshData part = loadPassMesh(object);
+        const Mat4 m = modelMatrix(object, FrameTime{});
+        auto apply = [&](float* v, float w) {
+            const float x = v[0], y = v[1], z = v[2];
+            for (int r = 0; r < 3; r++) v[r] = m.m[r][0] * x + m.m[r][1] * y + m.m[r][2] * z + m.m[r][3] * w;
+        };
+        for (auto& stream : part.streams) {
+            const bool point = stream.name == "position";
+            const bool direction = stream.name == "normal" || stream.name == "tangent";
+            if (stream.components >= 3 && (point || direction))
+                for (uint32_t i = 0; i < part.vertexCount; i++) {
+                    float* v = &stream.data[(size_t)i * stream.components];
+                    apply(v, point ? 1.0f : 0.0f);
+                    // The model only turns and scales evenly, so a direction
+                    // needs nothing more than its length back.
+                    if (direction) {
+                        Vec3 n = normalize({v[0], v[1], v[2]});
+                        v[0] = n.x, v[1] = n.y, v[2] = n.z;
+                    }
+                }
+            if (stream.name != "object" && std::find(names.begin(), names.end(), stream.name) == names.end())
+                names.push_back(stream.name);
+        }
+        // A mirroring scale turns the triangles inside out; turn them back.
+        if (object.model.scale < 0)
+            for (size_t i = 0; i + 2 < part.indices.size(); i += 3) std::swap(part.indices[i + 1], part.indices[i + 2]);
+        parts.push_back(std::move(part));
+    }
+
+    MeshData out;
+    for (auto& name : names) {
+        MeshStream stream{name, 0, {}};
+        for (auto& part : parts)
+            if (const MeshStream* found = part.find(name)) stream.components = std::max(stream.components, found->components);
+        out.streams.push_back(std::move(stream));
+    }
+    out.streams.push_back({"object", 1, {}});
+    for (size_t k = 0; k < parts.size(); k++) {
+        const MeshData& part = parts[k];
+        const uint32_t first = out.vertexCount;
+        for (auto& stream : out.streams) {
+            if (stream.name == "object") {
+                stream.data.insert(stream.data.end(), part.vertexCount, (float)k);
+                continue;
+            }
+            const MeshStream* found = part.find(stream.name);
+            for (uint32_t i = 0; i < part.vertexCount; i++)
+                for (uint32_t c = 0; c < stream.components; c++)
+                    stream.data.push_back(found && c < found->components ? found->data[(size_t)i * found->components + c]
+                                                                          : 0.0f);
+        }
+        for (uint32_t index : part.indices) out.indices.push_back(first + index);
+        out.vertexCount += part.vertexCount;
+        for (auto& note : part.notes) {
+            const std::string line = "object " + std::to_string(k) + " (" + placed.objects[k].mesh + "): " + note;
+            out.notes.push_back(line);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 MeshData loadPassMesh(const Placed& placed) {
-    if (placed.meshFile.empty()) return makeMesh(placed.shape);
-    MeshData mesh = loadMesh(placed.meshFile);
+    if (!placed.objects.empty()) return joinObjects(placed);
+    // One mesh is object 0, so that a shader written for several runs on it.
+    auto single = [](MeshData mesh) {
+        if (!mesh.find("object")) mesh.streams.push_back({"object", 1, std::vector<float>(mesh.vertexCount, 0.0f)});
+        return mesh;
+    };
+    if (placed.meshFile.empty()) return single(makeMesh(placed.shape));
+    MeshData mesh = single(loadMesh(placed.meshFile));
     if (placed.model.fit) {
         float scale = fitToUnitSphere(mesh);
         char text[160];

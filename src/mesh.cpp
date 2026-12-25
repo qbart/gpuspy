@@ -386,6 +386,7 @@ std::string guessStream(const std::string& fieldName, const std::string& semanti
         {"tangent0", "tangent"},
         {"color", "color"}, {"colour", "color"}, {"col", "color"}, {"color0", "color"},
         {"incolor", "color"}, {"acolor", "color"},
+        {"object", "object"}, {"objectid", "object"}, {"objectindex", "object"}, {"inobject", "object"},
     };
     // TEXCOORD with index 1 is looked up as "texcoord1".
     std::string bySemantic = simplified(semantic);

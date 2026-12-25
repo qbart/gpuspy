@@ -108,6 +108,8 @@ const char* kStarterProject = R"json(// @NAME@.json: starter project made by `gp
   // sphere, cube, plane, quad, fullscreen or a .obj, .gltf or .glb file. A
   // shape can be made to measure:
   //   { "shape": "plane", "size": [8, 8], "segments": 100, "uvScale": 4 }
+  // A list draws several, each placed by its own model:
+  //   [{ "mesh": "model.glb" }, { "mesh": "cube", "model": { "position": [2, 0, 0] } }]
   "mesh": "sphere",
   "clearColor": [0.02, 0.02, 0.03, 1],
 

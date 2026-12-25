@@ -98,10 +98,10 @@ Each is a folder under [`examples/`](examples) with a project file to open:
 | ![tessellation](docs/example-tessellation.png) | ![geometry](docs/example-geometry.png) | ![meshlets](docs/example-meshlets.png) |
 | A hull and a domain shader cut 128 triangles finer near the camera. | A geometry shader moves the triangles of a sphere apart. | A mesh shader draws a sphere in meshlets; a task shader leaves some out. |
 
-| [rays](examples/rays) | [raytracing](examples/raytracing) | [toon](examples/toon) |
-|:---:|:---:|:---:|
-| ![rays](docs/example-rays.png) | ![raytracing](docs/example-raytracing.png) | ![toon](docs/example-toon.png) |
-| A fragment shader that traces rays: shadows and a mirror. | Ray generation, miss, closest hit and any hit shaders: a mirror ball and a cube with holes. | The Utah teapot as a cartoon in seven passes: a shadow map, banded light, outlines and a glow, with watches on each step. |
+| [rays](examples/rays) | [raytracing](examples/raytracing) | [toon](examples/toon) | [objects](examples/objects) |
+|:---:|:---:|:---:|:---:|
+| ![rays](docs/example-rays.png) | ![raytracing](docs/example-raytracing.png) | ![toon](docs/example-toon.png) | ![objects](docs/example-objects.png) |
+| A fragment shader that traces rays: shadows and a mirror. | Ray generation, miss, closest hit and any hit shaders: a mirror ball and a cube with holes. | The Utah teapot as a cartoon in seven passes: a shadow map, banded light, outlines and a glow, with watches on each step. | Three objects in one pass, each placed on its own; the shader colours them by their `object` number. |
 
 ## Build
 
@@ -494,7 +494,37 @@ matrix: `"scale"`, then `"rotate": [x, y, z]` in degrees, then `"rotateY"` and
 of the default shapes unless the model says `"fit": false`.
 
 Textures are inputs like any other, see [Inputs](#inputs). Changing the mesh in
-the project file reloads it in the window; it cannot be edited there.
+the project file reloads it in the window.
+
+### Several objects
+
+A list draws several meshes in one pass, each put in place by its own
+`"model"`:
+
+```json
+"mesh": [
+  { "mesh": "chessboard.glb", "model": { "fit": false } },
+  { "mesh": "sphere", "model": { "position": [-1.6, 0.5, 0.8], "scale": 0.5 } },
+  { "mesh": "cube",   "model": { "position": [1.8, 0.4, -0.6], "rotateY": 30, "scale": 0.4 } }
+]
+```
+
+- They are made into one mesh when the project loads, so the pass draws them
+  in one go and everything else (watches, shapes, what later passes read,
+  rays, `check`) works as for one mesh.
+- Each vertex has an `object` attribute, 0 for the first object, by which the
+  shader tells them apart: `float object : OBJECT` among the vertex inputs,
+  handed on as `nointerpolation float` and read as `uint(round(object))`. A
+  single mesh is object 0, so such a shader runs on one too.
+- An object's model has `position`, `rotate`, `rotateY`, `scale` and `fit`.
+  Each is put in place once; `"spinY"` and the pass's own `"model"` move all
+  of them together. A file is fitted to the size of the default shapes unless
+  its model says `"fit": false`; the list as a whole is not fitted again.
+- In the window, **Add an object** in the mesh list adds a shape or a file of
+  the project's folder in front of the camera, and **Objects** below it moves,
+  turns, scales and removes each one, written to the project file when the
+  drag ends. A pass that takes the project's mesh changes the project's, so
+  every pass drawing it gets the object.
 
 ## Inputs
 

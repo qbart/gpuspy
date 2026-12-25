@@ -47,7 +47,14 @@ struct Placed {
     MeshShape shape;             // the built-in shape, when the mesh is no file
     std::string meshFile;        // resolved path when the mesh is a file, else empty
     Model model;
+    // "mesh" as a list: several meshes, each put in place by its own model
+    // and made into one mesh, each vertex knowing which it came from (the
+    // "object" attribute). `shape` and `meshFile` are then unused.
+    std::vector<Placed> objects;
 };
+
+// Every mesh file a mesh is made from: its own, or those of its objects.
+void meshFilesOf(const Placed& placed, std::vector<std::string>& files);
 
 // One of the things the rays of a shader can hit.
 struct RayObject {

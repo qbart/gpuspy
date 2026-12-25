@@ -79,12 +79,12 @@ Session::Session(Host& host, const std::string& projectPath, uint32_t frames,
     const bool passList = project.hasPassList;
     for (auto& pass : project.passes) {
         files.push_back(pass.shader);
-        if (!pass.meshFile.empty()) files.push_back(pass.meshFile);
+        meshFilesOf(pass, files);
         for (auto& input : pass.inputs) {
             std::string from;
             bool depth;
             for (auto& object : input.objects)
-                if (!object.own.meshFile.empty()) files.push_back(object.own.meshFile);
+                meshFilesOf(object.own, files);
             if (input.text.empty() || input.text[0] == '@') continue;
             if (parsePassOutput(input.text, from, depth)) continue;
             // A name that is no texture after all is reported further down; a

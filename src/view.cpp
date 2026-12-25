@@ -429,6 +429,8 @@ private:
     int cameraPassFor(size_t passIndex) const;
     void shareView(int passIndex);
     void zen();
+    void addObject(size_t pass, const std::string& mesh);
+    void objectRows(size_t pass);
     bool anyEdit() const;
     void resetEdits();
     void copyEdits();
@@ -533,6 +535,10 @@ private:
     // Zen: only the picture, over the whole window (Z).
     bool zen_ = false;
     double zenSince_ = 0;
+    // The placement of an object of a "mesh" list as it is being dragged,
+    // and after, until the reload that brings what was written to the file.
+    std::string draftKey_;
+    Model draft_;
     // The project file as the window's editor changes it (see editor.h).
     std::unique_ptr<ProjectEditor> editor_;
     std::optional<JsonText> document_; // as it was read last
@@ -1112,6 +1118,7 @@ void Viewer::reload(const std::vector<std::string>& changed) {
     needRender_ = true;
     status_ = (changed.empty() ? "loaded in " : "reloaded " + clockText() + " in ") + std::to_string(ms) + " ms";
     if (kept) status_ += ", values edited here kept";
+    draftKey_.clear();
     applyWireframe();
     printf("%s in %lld ms; watching %zu files\n", changed.empty() ? "loaded" : "reloaded", (long long)ms,
            watcher_.size());
@@ -2068,11 +2075,24 @@ void Viewer::passPanel(size_t index) {
                 for (auto& file : files_.meshes)
                     if (ImGui::Selectable(file.c_str(), file == mesh) && file != mesh)
                         edit([&] { editor().setPassValue(index, "mesh", file); });
+                const bool fullscreen = pass.objects.empty() && pass.meshFile.empty() && pass.shape.shape == "fullscreen";
+                if (!fullscreen) {
+                    ImGui::SeparatorText("Add an object");
+                    ImGui::PushID("add");
+                    for (const char* shape : {"sphere", "cube", "plane", "quad"})
+                        if (ImGui::Selectable(shape)) addObject(index, shape);
+                    for (auto& file : files_.meshes)
+                        if (ImGui::Selectable(file.c_str())) addObject(index, file);
+                    ImGui::PopID();
+                }
                 ImGui::EndCombo();
             }
+            ImGui::SetItemTooltip("Choosing a mesh draws that instead. \"Add an object\" draws it as well,\n"
+                                  "next to what is there, each placed on its own (see Objects below).");
         }
         ImGui::EndTable();
     }
+    if (!state.renderer->grid()) objectRows(index);
     if (list) {
         ImGui::BeginDisabled(index == 0);
         if (ImGui::SmallButton("Move up")) edit([&] { editor().movePass(index, -1); });
@@ -2088,6 +2108,125 @@ void Viewer::passPanel(size_t index) {
                               "read it. Its shader file stays. Ctrl+Z puts it back.");
         ImGui::EndDisabled();
     }
+    ImGui::PopID();
+}
+
+// Puts one more object into the pass's mesh, turning a single mesh into a
+// list of objects with that one first. It goes where the camera looks, a
+// little to the right, so that it is in sight.
+// Where the pass takes the project's mesh, the project's changes, so that
+// every pass drawing it (one drawing normals for outlines, say) gets it too.
+void Viewer::addObject(size_t index, const std::string& mesh) {
+    const Pass& pass = session_->project.passes[index];
+    const int cameraPass = cameraPassFor(index);
+    const Camera& camera = session_->project.passes[cameraPass >= 0 ? (size_t)cameraPass : index].camera;
+    const float yaw = camera.yaw * 3.14159265f / 180, aside = camera.distance * 0.25f;
+    auto round2 = [](float v) { return std::round((double)v * 100) / 100; };
+    const Json place = Json::array({round2(camera.target[0] + std::cos(yaw) * aside), round2(camera.target[1]),
+                                    round2(camera.target[2] - std::sin(yaw) * aside)});
+    edit([&] {
+        editor().change("add an object", [&](JsonText& text) {
+            const JsonText::Path path = ProjectEditor::placedPath(text, index, "mesh");
+            Json added = {{"mesh", mesh}, {"model", {{"position", place}, {"scale", 0.5}}}};
+            if (text.has(path) && text.value(path).is_array()) {
+                text.insert(path, text.size(path), added);
+                return;
+            }
+            Json first = {{"mesh", text.has(path) ? text.value(path) : Json("sphere")}};
+            // A file the pass kept at its own size stays so as an object.
+            if (!pass.meshFile.empty() && !pass.model.fit) first["model"] = {{"fit", false}};
+            text.set(path, Json::array({first, added}));
+        });
+    });
+}
+
+// The objects of the pass's mesh, when it is a list: where each is, how it is
+// turned and how large, and a way to take it out. A change is written to the
+// project file when the drag ends, and the mesh is made again from it.
+void Viewer::objectRows(size_t index) {
+    const Pass& pass = session_->project.passes[index];
+    if (pass.objects.empty()) return;
+    ImGui::PushID("objects");
+    ImGui::SeparatorText("Objects");
+    auto write = [&](size_t k, const Model& model) {
+        const Model& was = pass.objects[k].model;
+        auto round4 = [](float v) { return std::round((double)v * 1e4) / 1e4; };
+        edit([&] {
+            editor().change("place an object", [&](JsonText& text) {
+                JsonText::Path at = ProjectEditor::placedPath(text, index, "mesh");
+                at.push_back(k);
+                at.push_back(std::string("model"));
+                auto put = [&](const char* key, const Json& value) {
+                    JsonText::Path path = at;
+                    path.push_back(std::string(key));
+                    text.set(path, value);
+                };
+                if (memcmp(model.position, was.position, sizeof model.position))
+                    put("position", Json::array({round4(model.position[0]), round4(model.position[1]),
+                                                 round4(model.position[2])}));
+                if (model.rotateY != was.rotateY) put("rotateY", round4(model.rotateY));
+                if (model.scale != was.scale) put("scale", round4(model.scale));
+            });
+        });
+    };
+    int removed = -1;
+    for (size_t k = 0; k < pass.objects.size(); k++) {
+        const Placed& object = pass.objects[k];
+        ImGui::PushID((int)k);
+        const std::string key = pass.name + "/" + std::to_string(k) + "/" + object.mesh;
+        Model shown = draftKey_ == key ? draft_ : object.model;
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%zu  %s", k, object.mesh.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Remove")) removed = (int)k;
+        ImGui::SetItemTooltip("Takes the object out of the mesh. Ctrl+Z puts it back.");
+        if (ImGui::BeginTable("rows", 2, ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch, 0.36f);
+            ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch, 0.64f);
+            bool done = false;
+            auto field = [&](const char* name, const std::function<void()>& widget) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("%s", name);
+                ImGui::TableNextColumn();
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                widget();
+                if (ImGui::IsItemActive()) draftKey_ = key, draft_ = shown;
+                done = done || ImGui::IsItemDeactivatedAfterEdit();
+            };
+            field("position", [&] { ImGui::DragFloat3("##position", shown.position, 0.01f, 0, 0, "%.3f"); });
+            field("rotateY", [&] { ImGui::DragFloat("##rotateY", &shown.rotateY, 0.5f, -1e6f, 1e6f, "%.1f deg"); });
+            field("scale", [&] {
+                ImGui::DragFloat("##scale", &shown.scale, std::max(0.001f, std::fabs(shown.scale) * 0.01f), 1e-4f, 1e6f, "%.3f");
+            });
+            ImGui::EndTable();
+            if (done) write(k, shown);
+        }
+        ImGui::PopID();
+    }
+    if (removed >= 0) {
+        edit([&] {
+            editor().change("remove an object", [&](JsonText& text) {
+                const JsonText::Path path = ProjectEditor::placedPath(text, index, "mesh");
+                if (pass.objects.size() > 1) {
+                    JsonText::Path item = path;
+                    item.push_back((size_t)removed);
+                    text.remove(item);
+                    return;
+                }
+                // The last one goes back to being the pass's mesh.
+                JsonText::Path mesh = path;
+                mesh.push_back((size_t)0);
+                mesh.push_back(std::string("mesh"));
+                text.set(path, text.value(mesh));
+            });
+        });
+    }
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextDisabled("Drag a value; the mesh is made again when you let go. The shader tells the "
+                        "objects apart by its \"object\" vertex input, 0 for the first.");
+    ImGui::PopTextWrapPos();
     ImGui::PopID();
 }
 
