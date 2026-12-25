@@ -428,6 +428,7 @@ private:
     void inputsPanel(size_t passIndex);
     int cameraPassFor(size_t passIndex) const;
     void shareView(int passIndex);
+    void zen();
     bool anyEdit() const;
     void resetEdits();
     void copyEdits();
@@ -528,9 +529,10 @@ private:
     // tile, for those it was chosen for here; what the shader declares with
     // WATCH_SHAPE is a shape until told otherwise, any other watch is not.
     std::map<std::string, bool> shapeChoice_;
-    bool fit_ = true;
-    float zoom_ = 1;      // window pixels per image pixel
-    ImVec2 centre_{0, 0}; // image position shown in the middle of the canvas
+    float zoom_ = 1;      // window pixels per image pixel, as the picture fits the canvas
+    // Zen: only the picture, over the whole window (Z).
+    bool zen_ = false;
+    double zenSince_ = 0;
     // The project file as the window's editor changes it (see editor.h).
     std::unique_ptr<ProjectEditor> editor_;
     std::optional<JsonText> document_; // as it was read last
@@ -1274,13 +1276,17 @@ void Viewer::keys() {
     if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) playing_ = false, step(1);
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) playing_ = false, step(-1);
     if (ImGui::IsKeyPressed(ImGuiKey_Home, false)) frame_ = 0, needRender_ = true;
-    if (ImGui::IsKeyPressed(ImGuiKey_F, false)) fit_ = true;
+    if (ImGui::IsKeyPressed(ImGuiKey_Z, false) && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt)
+        zen_ = !zen_, zenSince_ = now;
     if (ImGui::IsKeyPressed(ImGuiKey_W, false) && session_) {
         const Tile* tile = selected();
         wire_ = tile && wireShown(tile->pass) ? 0 : 1;
         applyWireframe();
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) pinned_ = false;
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        if (zen_) zen_ = false;
+        else pinned_ = false;
+    }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) saveCapture();
 }
 
@@ -1483,29 +1489,46 @@ void Viewer::canvas(Tile& tile, ImVec2 size) {
                                ImGuiButtonFlags_MouseButtonRight);
     const bool hovered = ImGui::IsItemHovered(), active = ImGui::IsItemActive();
 
-    // The right button turns the camera the picture was drawn with; the wheel
-    // moves it closer or further while the button is held. A shape has a
-    // camera of its own, so that looking around it does not change what the
-    // shader is given.
+    // The canvas is a view of the scene, not a picture to move around: a drag
+    // with the left or right button turns the camera the picture was drawn
+    // with, the middle button slides it, the wheel moves it closer or further,
+    // and a click that was not a drag pins the pixel. A shape has a camera of
+    // its own, so that looking around it does not change what the shader is
+    // given.
     const bool shaped = session_->passes[tile.pass].shape >= 0;
     const int cameraPass = shaped ? (int)tile.pass : cameraPassFor(tile.pass);
-    const bool orbiting = active && cameraPass >= 0 && ImGui::IsMouseDown(ImGuiMouseButton_Right);
-    if (orbiting) {
+    if (ImGui::IsItemActivated()) dragged_ = false;
+    const bool turning = active && (ImGui::IsMouseDragging(ImGuiMouseButton_Left) ||
+                                    ImGui::IsMouseDown(ImGuiMouseButton_Right));
+    const bool sliding = active && ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+    if (active && (turning || sliding || ImGui::IsMouseDragging(ImGuiMouseButton_Middle))) dragged_ = true;
+    const bool moved = io.MouseDelta.x != 0 || io.MouseDelta.y != 0;
+    const bool wheel = hovered && io.MouseWheel != 0;
+    if (cameraPass >= 0 && (((turning || sliding) && moved) || wheel)) {
         Pass& seen = session_->project.passes[cameraPass];
         Camera& camera = shaped ? seen.shapeCamera : seen.camera;
-        // Turning the pass's own camera takes the view of its shapes along.
-        const bool both = !shaped;
-        if (io.MouseDelta.x != 0 || io.MouseDelta.y != 0) {
+        if (turning && moved) {
             camera.yaw -= io.MouseDelta.x * 0.4f;
             camera.pitch = std::clamp(camera.pitch + io.MouseDelta.y * 0.4f, -89.0f, 89.0f);
-            needRender_ = true;
         }
-        if (io.MouseWheel != 0) {
-            camera.distance = std::clamp(camera.distance * std::pow(0.9f, io.MouseWheel), 0.01f, 1e6f);
-            needRender_ = true;
+        if (sliding && moved) {
+            // The target moves with the mouse, as far as a point at its
+            // distance moves on screen.
+            const float yaw = camera.yaw * 3.14159265f / 180, pitch = camera.pitch * 3.14159265f / 180;
+            const float right[3] = {std::cos(yaw), 0, -std::sin(yaw)};
+            const float up[3] = {-std::sin(pitch) * std::sin(yaw), std::cos(pitch), -std::sin(pitch) * std::cos(yaw)};
+            const float perPoint =
+                2 * camera.distance * std::tan(camera.fov * 3.14159265f / 360) / std::max(size.y, 1.0f);
+            for (int k = 0; k < 3; k++)
+                camera.target[k] += (-io.MouseDelta.x * right[k] + io.MouseDelta.y * up[k]) * perPoint;
         }
-        if (both) seen.shapeCamera = seen.camera;
-        if (both) shareView(cameraPass);
+        if (wheel) camera.distance = std::clamp(camera.distance * std::pow(0.9f, io.MouseWheel), 0.01f, 1e6f);
+        needRender_ = true;
+        // Turning the pass's own camera takes the view of its shapes along.
+        if (!shaped) {
+            seen.shapeCamera = seen.camera;
+            shareView(cameraPass);
+        }
     }
     const float width = (float)tile.picture.image.width, height = (float)tile.picture.image.height;
     const ImVec2 middle(origin.x + size.x / 2, origin.y + size.y / 2);
@@ -1519,31 +1542,10 @@ void Viewer::canvas(Tile& tile, ImVec2 size) {
         canvasWidth_ = wantedWidth, canvasHeight_ = wantedHeight;
         canvasSince_ = glfwGetTime();
     }
-    // A picture drawn for the canvas covers it; any other is shown whole,
-    // with a little room around it.
-    const bool covers = tile.pass < filled_.size() && filled_[tile.pass];
-    const float fitZoom = std::max(0.01f, std::min(size.x / width, size.y / height) * (covers ? 1.0f : 0.96f));
-    if (fit_) {
-        zoom_ = fitZoom;
-        centre_ = ImVec2(width / 2, height / 2);
-    }
-    if (hovered && io.MouseWheel != 0 && !orbiting) {
-        // Keep the image point under the mouse where it is.
-        const ImVec2 under(centre_.x + (io.MousePos.x - middle.x) / zoom_,
-                           centre_.y + (io.MousePos.y - middle.y) / zoom_);
-        zoom_ = std::clamp(zoom_ * std::pow(1.25f, io.MouseWheel), std::min(fitZoom, 1.0f) * 0.25f, 96.0f);
-        centre_ = ImVec2(under.x - (io.MousePos.x - middle.x) / zoom_, under.y - (io.MousePos.y - middle.y) / zoom_);
-        fit_ = false;
-    }
-    if (ImGui::IsItemActivated()) dragged_ = false;
-    if (active && (ImGui::IsMouseDragging(ImGuiMouseButton_Left) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle))) {
-        centre_.x -= io.MouseDelta.x / zoom_;
-        centre_.y -= io.MouseDelta.y / zoom_;
-        dragged_ = true;
-        fit_ = false;
-    }
-
-    const ImVec2 p0(std::round(middle.x - centre_.x * zoom_), std::round(middle.y - centre_.y * zoom_));
+    // The picture fits the canvas: one drawn for it covers it, any other is
+    // shown whole, in the middle.
+    zoom_ = std::max(0.01f, std::min(size.x / width, size.y / height));
+    const ImVec2 p0(std::round(middle.x - width * zoom_ / 2), std::round(middle.y - height * zoom_ / 2));
     const ImVec2 p1(p0.x + width * zoom_, p0.y + height * zoom_);
 
     hovering_ = false;
@@ -1613,15 +1615,7 @@ void Viewer::centre() {
             ImGui::PopStyleColor();
         }
         ImGui::SameLine(0, 14 * scale_);
-        if (ImGui::Button("Fit")) fit_ = true;
-        ImGui::SetItemTooltip("F");
-        ImGui::SameLine();
-        if (ImGui::Button("1:1")) zoom_ = 1, fit_ = false;
-        ImGui::SameLine();
-        if (ImGui::Checkbox("Fill", &fill_)) {
-            saveFill(fill_);
-            fit_ = true;
-        }
+        if (ImGui::Checkbox("Fill", &fill_)) saveFill(fill_);
         ImGui::SetItemTooltip("Draw the picture as large as this area instead of at the project's \"size\".\n"
                               "Passes of another size than the last one keep theirs, and `gpuspy run`\n"
                               "always uses the project's.");
@@ -1646,13 +1640,10 @@ void Viewer::centre() {
             }
             ImGui::SetItemTooltip("On: the mesh drawn where this watch puts it, which is the shape the mesh has\n"
                                   "at that point of the shader, in the fragment shader's colours. A float4 is\n"
-                                  "divided by its w. Right-drag looks around the shape without moving the\n"
+                                  "divided by its w. A drag looks around the shape without moving the\n"
                                   "camera the shader is given. WATCH_SHAPE in the shader turns it on from the start.\n"
                                   "Off: the values of the watch, on the mesh as the shader draws it.");
         }
-        ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%.0f%%", zoom_ * 100);
 
         if (tile->watch >= 0 && (size_t)tile->watch < pass.frame.watches.size() &&
             pass.frame.watches[tile->watch].kind != WatchKind::None && !shapeOf(*tile)) {
@@ -1895,9 +1886,9 @@ void Viewer::inputsPanel(size_t passIndex) {
             ImGui::EndTable();
         }
         if (session_->passes[passIndex].shape >= 0)
-            ImGui::TextDisabled("Right-drag looks around the shape\nand leaves this camera where it is.");
+            ImGui::TextDisabled("A drag looks around the shape\nand leaves this camera where it is.");
         else
-            ImGui::TextDisabled("Right-drag the picture to orbit;\nwheel while dragging for distance.");
+            ImGui::TextDisabled("Drag the picture to orbit, middle-drag\nto slide, wheel for distance.");
         ImGui::SeparatorText(own ? "Model" : ("Model of " + pass.name).c_str());
         if (beginRows("model")) {
             Model& m = pass.model;
@@ -2574,14 +2565,51 @@ void Viewer::side() {
     ImGui::PopTextWrapPos();
 }
 
+// Zen: the selected picture over the whole window, nothing else. Z or Esc
+// brings the rest back; the keys and the mouse do what they do otherwise.
+void Viewer::zen() {
+    Tile* tile = session_ ? selected() : nullptr;
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const ImVec2 size = ImGui::GetContentRegionAvail();
+    if (tile) canvas(*tile, ImVec2(std::max(size.x, 16.0f), std::max(size.y, 16.0f)));
+    else hovering_ = false;
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    const float pad = 10 * scale_;
+    float y = origin.y + pad;
+    auto say = [&](const std::string& text, ImU32 colour) {
+        const ImVec2 at(origin.x + pad, y), extent = ImGui::CalcTextSize(text.c_str());
+        draw->AddRectFilled(ImVec2(at.x - 6 * scale_, at.y - 3 * scale_),
+                            ImVec2(at.x + extent.x + 6 * scale_, at.y + extent.y + 3 * scale_), IM_COL32(0, 0, 0, 170),
+                            4 * scale_);
+        draw->AddText(at, colour, text.c_str());
+        y += extent.y + 10 * scale_;
+    };
+    if (!error_.empty()) say(session_ ? "This version does not load: Z to see why" : "The project does not load: Z to see why",
+                             IM_COL32(255, 120, 110, 255));
+    // A reminder of the way back, for a moment.
+    const double shown = glfwGetTime() - zenSince_;
+    if (shown < 3) {
+        const float alpha = (float)std::clamp(3 - shown, 0.0, 1.0);
+        say("Z or Esc: back to the panels", IM_COL32(230, 230, 230, (int)(alpha * 255)));
+    }
+}
+
 void Viewer::ui() {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->WorkPos);
     ImGui::SetNextWindowSize(viewport->WorkSize);
+    const bool bare = zen_;
+    if (bare) ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::Begin("gpuspy", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollWithMouse);
+    if (bare) ImGui::PopStyleVar();
     keys();
+    if (zen_) {
+        zen();
+        ImGui::End();
+        return;
+    }
     toolbar();
     ImGui::Spacing();
 

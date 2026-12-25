@@ -200,11 +200,13 @@ of the window's interface.
 - **Left:** the render passes in the order they run. Each has the picture it
   draws, then its watches under the shader stage they are in. Passes and
   stages fold. Click a tile to make it the main picture.
-- **Middle:** the selected picture. The wheel zooms, a left-drag moves, `Fit`
-  (or `F`) shows it whole and `1:1` at one pixel per pixel. A watch has a
-  range that says which values are black and which are white.
-- **Right:** every watch at the pixel under the mouse (click to keep the
-  pixel while the frames play, `Esc` to let go), then the camera, the model
+- **Middle:** the selected picture, always fitted to the space, as a view of
+  the scene rather than an image to move around: a left- or right-drag
+  orbits the camera, a middle-drag slides it, the wheel moves it closer or
+  further, and a click keeps the pixel. A watch has a range that says which
+  values are black and which are white.
+- **Right:** every watch at the pixel under the mouse (click the picture to
+  keep the pixel while the frames play, `Esc` to let go), then the camera, the model
   and the inputs, then what was loaded and how long a frame takes.
 
 With **Fill** ticked, which it is at first, the final picture is drawn as
@@ -223,12 +225,15 @@ where the watch puts it; **Shape** switches such a watch between that and its
 values, and can make a shape of another watch, see [Shapes](#shapes).
 
 The camera, the model and every number or colour given in the project file can
-be changed in the right panel (drag, or Ctrl+click to type), and a right-drag
-on the picture orbits the camera. Passes that take the project's camera and
-model, rather than setting their own, move together, so a pass that only
-draws normals for outlines stays in step with the colours. Edits survive reloads; **Save** writes them
-into the project file, and `Copy as JSON` puts them on the clipboard in its
+be changed in the right panel (drag, or Ctrl+click to type), or with the
+mouse on the picture. Passes that take the project's camera and model, rather
+than setting their own, move together, so a pass that only draws normals for
+outlines stays in step with the colours. Edits survive reloads; **Save**
+writes them into the project file, and `Copy as JSON` puts them on the clipboard in its
 format.
+
+`Z` is zen: only the selected picture, over the whole window, drawn at that
+size with **Fill**; `Z` or `Esc` brings the panels back.
 
 `Space` plays and pauses, the arrow keys step a frame, `Home` goes back to the
 first, `Ctrl+S` saves a capture of the frame on screen, `Ctrl+Z` undoes the
@@ -408,8 +413,8 @@ with the pass's camera and coloured by the fragment shader.
   the picture, switches the selected watch to its values and back, and makes
   a shape of a `float2`, `float3` or `float4` that was watched with plain
   `WATCH`. While a shape is selected the mouse reads every watch at the point
-  of the shape it is over, and a right-drag looks around the shape without
-  moving the camera the shader is given; a right-drag on any other picture
+  of the shape it is over, and a drag looks around the shape without
+  moving the camera the shader is given; a drag on any other picture
   moves that camera, and the view of the shapes with it.
 - **`gpuspy run`** writes `shape_<watch>.png` next to `watch_<watch>.png`.
 - **`"shape": "2 skewed"`** in the project file makes the pass itself draw
